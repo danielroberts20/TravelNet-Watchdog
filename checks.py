@@ -19,6 +19,7 @@ from config import (
     TRAVELNET_LAN_HOST,
     TRAVELNET_API_URL_LAN,
     PREFECT_API_URL,
+    PREFECT_API_AUTH_STRING,
     TRAVELNET_SSH_USER,
     PREFECT_WORKER_CONTAINER,
     SHELLY_IP,
@@ -215,6 +216,15 @@ def check_prefect_serve() -> tuple[bool, str]:
     return output == "ok", output
 
 
+def _prefect_auth() -> tuple[str, str] | None:
+    """Split PREFECT_API_AUTH_STRING on the first ':' into (user, password).
+    Returns None if unset or malformed (no colon)."""
+    if not PREFECT_API_AUTH_STRING or ":" not in PREFECT_API_AUTH_STRING:
+        return None
+    user, password = PREFECT_API_AUTH_STRING.split(":", 1)
+    return user, password
+
+
 def check_prefect_recent_flow() -> tuple[bool, str]:
     """
     Check at least one flow run completed or failed in the last 25 hours.
@@ -236,6 +246,7 @@ def check_prefect_recent_flow() -> tuple[bool, str]:
                 "limit": 1,
                 "sort": "START_TIME_DESC",
             },
+            auth=_prefect_auth(),
             timeout=10,
         )
         if resp.status_code != 200:
