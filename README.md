@@ -31,6 +31,12 @@ the token when you use a control and keeps it in `sessionStorage` for the tab.
 curl -X POST -H "Authorization: Bearer $WATCHDOG_ADMIN_TOKEN" http://<watchdog>:9001/maintenance
 ```
 
+## Pico display Wi-Fi credentials
+
+The Pico reads its Wi-Fi name and password from `pico/wifi_secrets.py`, which is not in git. Copy
+`pico/wifi_secrets.example.py` to `pico/wifi_secrets.py`, fill it in, and copy it to the Pico next to `config.py`
+(copy `wifi_secrets.py` first, then the new `config.py`, or the display cannot join the network).
+
 ## Running manually
 
 ```bash
