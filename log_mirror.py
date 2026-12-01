@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 
 from config import TRAVELNET_LAN_HOST, TRAVELNET_SSH_USER
+from logtools import redact
 
 MIRROR_CONTAINERS = [
     "travelnet",
@@ -61,6 +62,6 @@ def mirror_travelnet_logs() -> None:
         log.info(f"\n=== {ts} ===")
 
         if result.returncode == 0:
-            log.info(result.stdout.strip() or "(no output)")
+            log.info(redact(result.stdout.strip()) or "(no output)")
         else:
-            log.warning(f"[SSH FAILED] {result.stderr.strip()}")
+            log.warning(f"[SSH FAILED] {redact(result.stderr.strip())}")
