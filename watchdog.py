@@ -89,6 +89,7 @@ from config import (
     TRAVELNET_HEARTBEAT_URL,
     TRAVELNET_LAN_HOST,
     WATCHDOG_TOKEN,
+    WATCHDOG_HEALTHCHECK_IO_PING_URL,
     CERT_PATH,
     FAILURE_THRESHOLD_LADDER,
     PREFECT_ALERT_THRESHOLD,
@@ -103,6 +104,7 @@ from config import (
     FINAL_ALERT_REPEAT_SECONDS,
     STARTUP_ALERT_QUIET_SECONDS,
 )
+import healthcheck
 import recovery_state
 from server import (
     start_server,
@@ -490,6 +492,7 @@ def run():
 
         # --- Heartbeat and sleep (unconditional) ---
         push_heartbeat(internet_ok, tailscale_ok, api_ok, prefect_healthy, ssh_ok, consecutive_failures)
+        healthcheck.ping(WATCHDOG_HEALTHCHECK_IO_PING_URL)   # off-site dead-man's switch: stops arriving if this loop or the network dies
         update_watchdog_state(
             consecutive_failures=consecutive_failures,
             consecutive_successes=consecutive_successes,
