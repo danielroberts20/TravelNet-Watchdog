@@ -16,7 +16,7 @@ TRAVELNET_HEARTBEAT_URL = os.getenv(
 TRAVELNET_API_URL = os.getenv("TRAVELNET_API_URL", "https://api.travelnet.dev")
 # Direct-to-container health probe (bypasses nginx entirely) — plain HTTP over the LAN.
 TRAVELNET_API_URL_LAN = os.getenv("TRAVELNET_API_URL_LAN", f"http://{TRAVELNET_LAN_HOST}:8000")
-PREFECT_API_URL = os.getenv("PREFECT_API_URL", f"http://{TRAVELNET_TAILSCALE_HOST}:4200/api")
+PREFECT_API_URL = os.getenv("PREFECT_API_URL", f"http://{TRAVELNET_LAN_HOST}:4200/api")
 PREFECT_WORKER_CONTAINER = os.getenv("PREFECT_WORKER_CONTAINER", "prefect-server")
 # HTTP Basic auth for the Prefect API, format "user:password". Empty = no auth.
 PREFECT_API_AUTH_STRING = os.getenv("PREFECT_API_AUTH_STRING", "")
@@ -71,9 +71,6 @@ FINAL_ALERT_REPEAT_SECONDS = int(os.getenv("FINAL_ALERT_REPEAT_SECONDS", str(3 *
 INTERNET_FAIL_THRESHOLD  = int(os.getenv("INTERNET_FAIL_THRESHOLD",  "2"))
 API_FAIL_THRESHOLD       = int(os.getenv("API_FAIL_THRESHOLD",       "2"))
 SSH_FAIL_THRESHOLD       = int(os.getenv("SSH_FAIL_THRESHOLD",       "2"))
-CLOUDFLARE_FAIL_THRESHOLD = int(os.getenv("CLOUDFLARE_FAIL_THRESHOLD", "3"))
-SHELLY_FAIL_THRESHOLD    = int(os.getenv("SHELLY_FAIL_THRESHOLD",    "3"))
-PREFECT_FAIL_THRESHOLD   = int(os.getenv("PREFECT_FAIL_THRESHOLD",   "3"))
 
 # --- TLS certificate expiry monitoring ---
 CERT_WARN_DAYS     = 21   # alert when fewer than this many days remain
