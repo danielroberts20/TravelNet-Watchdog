@@ -7,3 +7,5 @@ certs/
 checks.py
 mirror_logs/
 watchdog.log.*
+state.json
+.state-*
