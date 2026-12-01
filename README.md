@@ -20,6 +20,17 @@ cp .env.example .env
 # edit .env with real values
 ```
 
+## Control token
+
+The control routes on port 9001 (`/action/*`, `/maintenance`) and the log routes (`/logs*`) require
+`Authorization: Bearer <WATCHDOG_ADMIN_TOKEN>`. If the variable is unset those routes refuse every request
+(503); they are never left open. The status page (`/`), `/status` and `/heartbeat` stay open. The web page asks for
+the token when you use a control and keeps it in `sessionStorage` for the tab.
+
+```bash
+curl -X POST -H "Authorization: Bearer $WATCHDOG_ADMIN_TOKEN" http://<watchdog>:9001/maintenance
+```
+
 ## Running manually
 
 ```bash

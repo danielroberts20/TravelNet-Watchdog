@@ -4,6 +4,7 @@ Runs in a background thread alongside the main monitoring loop.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import threading
 import time
 from log_mirror import MIRROR_LOG_DIR, MIRROR_CONTAINERS
 import actions as _actions
+from config import WATCHDOG_ADMIN_TOKEN
 
 logger = logging.getLogger(__name__)
 
@@ -290,6 +292,22 @@ function toggleChecksExpanded(){
   document.getElementById('checks-summary').classList.toggle('expanded', _checksExpanded);
 }
 
+function wdToken(){ return sessionStorage.getItem('wdToken') || ''; }
+function api(url, opts, interactive){
+  opts = opts || {};
+  var t = wdToken();
+  if(!t && interactive){
+    t = (window.prompt('Control token') || '').trim();
+    if(t){ sessionStorage.setItem('wdToken', t); }
+  }
+  if(!t){ return Promise.reject(new Error('no token')); }
+  opts.headers = Object.assign({}, opts.headers, {'Authorization': 'Bearer ' + t});
+  return fetch(url, opts).then(function(r){
+    if(r.status === 401){ sessionStorage.removeItem('wdToken'); }
+    return r;
+  });
+}
+
 function esc(s){
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
@@ -443,7 +461,7 @@ function triggerAction(action,btn){
     btn.textContent = btn._orig;
     btn.classList.remove('armed');
     btn._armed = false;
-    fetch('/action/'+action+'?confirm=yes',{method:'POST'})
+    api('/action/'+action+'?confirm=yes',{method:'POST'},true)
       .then(function(r){return r.json();})
       .then(function(){setTimeout(statusRefresh,600);})
       .catch(function(){});
@@ -462,18 +480,18 @@ function triggerAction(action,btn){
 }
 
 function toggleMaintenance(){
-  fetch('/maintenance',{method:'POST'}).then(statusRefresh).catch(function(){});
+  api('/maintenance',{method:'POST'},true).then(statusRefresh).catch(function(){});
 }
 function forceMaintenance(){
-  fetch('/maintenance?force=1',{method:'POST'}).then(statusRefresh).catch(function(){});
+  api('/maintenance?force=1',{method:'POST'},true).then(statusRefresh).catch(function(){});
 }
 function clearMaintenance(){
-  fetch('/maintenance',{method:'DELETE'}).then(statusRefresh).catch(function(){});
+  api('/maintenance',{method:'DELETE'},true).then(statusRefresh).catch(function(){});
 }
 
-function fetchLogs(){
+function fetchLogs(auto){
   var n = document.getElementById('log-n').value;
-  fetch('/logs?n='+n).then(function(r){return r.json();}).then(function(d){
+  api('/logs?n='+n, {}, auto !== false).then(function(r){return r.json();}).then(function(d){
     var pre = document.getElementById('log-pre');
     if(!d.lines||d.lines.length===0){pre.innerHTML='<span class="muted">No log lines.</span>';return;}
     pre.innerHTML = d.lines.map(function(line){
@@ -488,7 +506,7 @@ function fetchLogs(){
 
 function toggleLogAuto(){
   if(document.getElementById('log-auto').checked){
-    _logTimer = setInterval(fetchLogs,10000);
+    _logTimer = setInterval(function(){fetchLogs(false);},10000);
   } else {
     if(_logTimer){clearInterval(_logTimer);_logTimer=null;}
   }
@@ -496,7 +514,7 @@ function toggleLogAuto(){
 
 statusRefresh();
 setInterval(statusRefresh,15000);
-fetchLogs();
+fetchLogs(false);
 </script>
 </body>
 </html>"""
@@ -507,6 +525,20 @@ class Handler(BaseHTTPRequestHandler):
     # step forever; combined with a single-threaded server that wedges every
     # later connection behind it until the OS backlog fills and everyone times out.
     timeout = 10
+
+    def _require_token(self) -> bool:
+        """True if the request carries the control token. Otherwise sends 401 (or 503 when no token is configured:
+        the protected routes are refused, never left open) and returns False."""
+        expected = WATCHDOG_ADMIN_TOKEN
+        if not expected:
+            self._json_response(503, {"error": "Control token is not configured on the Watchdog"})
+            return False
+        header = self.headers.get("Authorization", "")
+        given = header[len("Bearer "):] if header.startswith("Bearer ") else ""
+        if not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+            self._json_response(401, {"error": "Unauthorised"})
+            return False
+        return True
 
     def _json_response(self, code: int, data: dict):
         body = json.dumps(data).encode("utf-8")
@@ -555,7 +587,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json_response(500, {"error": str(e)})
 
-        elif path == "/logs":
+        elif path == "/logs" or path.startswith("/logs/"):
+            if not self._require_token():
+                return
+            self._get_logs(path, query)
+
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _get_logs(self, path, query):
+        if path == "/logs":
             try:
                 n = int(query.get("n", ["100"])[0])
                 n = max(1, min(n, 500))
@@ -569,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json_response(500, {"error": str(e), "lines": []})
 
-        elif path.startswith("/logs/"):
+        else:
             container = path[len("/logs/"):]
 
             if container == "watchdog":
@@ -603,15 +645,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_response(404)
                     self.end_headers()
 
-        else:
-            self.send_response(404)
-            self.end_headers()
-
     def do_POST(self):
         from urllib.parse import urlparse, parse_qs
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+
+        if path == "/maintenance" or path.startswith("/action/"):
+            if not self._require_token():
+                return
 
         if path == "/maintenance":
             forced = query.get("force") == ["1"]
@@ -645,6 +687,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         if self.path == "/maintenance":
+            if not self._require_token():
+                return
             clear_maintenance_mode()
             self._json_response(200, {"status": "ok", "cleared": True})
         else:
@@ -656,6 +700,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def start_server():
+    if not WATCHDOG_ADMIN_TOKEN:
+        logger.warning("WATCHDOG_ADMIN_TOKEN is not set: the control and log routes on port %d will refuse every request", PORT)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

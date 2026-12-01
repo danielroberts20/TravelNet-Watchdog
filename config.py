@@ -23,6 +23,9 @@ PREFECT_API_AUTH_STRING = os.getenv("PREFECT_API_AUTH_STRING", "")
 TRAVELNET_API_TOKEN = os.getenv("TRAVELNET_API_TOKEN", "")
 TRAVELNET_SSH_USER = os.getenv("TRAVELNET_SSH_USER", "dan")
 WATCHDOG_TOKEN = os.getenv("WATCHDOG_TOKEN", "")  # for health checks and notifications
+# Bearer token required by this server's control routes (actions, maintenance mode) and log routes.
+# Separate from WATCHDOG_TOKEN (which TravelNet also holds). Unset = those routes are refused, not open.
+WATCHDOG_ADMIN_TOKEN = os.getenv("WATCHDOG_ADMIN_TOKEN", "")
 
 # --- Log mirroring ---
 MIRROR_INTERVAL_CYCLES = 5  # every ~5 minutes
