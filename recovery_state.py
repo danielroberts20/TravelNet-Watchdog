@@ -29,7 +29,7 @@ OUTAGE_FIELDS = {
 # Always restored, however old: they are what stops a rebooting Watchdog repeating itself.
 ALWAYS_FIELDS = {
     "last_recovery_at": float, "power_cycles": int, "last_power_cycle_at": float,
-    "final_alert_at": float, "notified_final": bool,
+    "final_alert_at": float, "notified_final": bool, "last_start_alert_at": float,
 }
 
 
@@ -92,7 +92,7 @@ def restore(saved: dict, now: float, max_age_seconds: float) -> dict:
         value = _coerce(saved.get(key), kind)
         if value is not None:
             out[key] = value
-    for key in ("last_recovery_at", "last_power_cycle_at", "final_alert_at"):
+    for key in ("last_recovery_at", "last_power_cycle_at", "final_alert_at", "last_start_alert_at"):
         out[key] = min(out[key], now)
     out["cert_notified"] = saved.get("cert_notified") if isinstance(saved.get("cert_notified"), dict) and not stale else {}
     return out
@@ -111,3 +111,12 @@ def power_cycle_decision(count: int, last_at: float, now: float, max_cycles: int
     if count < max_cycles:
         return "go", count + 1
     return "capped", count
+
+
+def start_alert_due(last_alert_at: float, now: float, quiet_seconds: float) -> bool:
+    """Should the "Watchdog started" push be sent? Not if one went out within `quiet_seconds`.
+
+    The Pi can reboot repeatedly (under-voltage); every boot pushing "started" is noise. A restore clamps a saved
+    time in the future (clock not synced yet) to `now`, which counts as recent, so a lagging clock stays quiet too.
+    """
+    return not last_alert_at or (now - last_alert_at) >= quiet_seconds

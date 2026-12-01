@@ -105,3 +105,22 @@ def test_state_file_is_written_during_an_outage(wd, tmp_path):
     run_cycles(wd, state, cycles=8)
     saved = recovery_state.load_state(str(state))
     assert saved["consecutive_failures"] >= 5 and "saved_at" in saved
+
+
+def _started(calls):
+    return [a for a in calls["alerts"] if a[1] == "Watchdog started."]
+
+
+def test_started_push_is_sent_once_then_quiet_on_quick_restarts(wd, tmp_path):
+    state = tmp_path / "state.json"
+    first = run_cycles(wd, state, cycles=3, api_down=False)
+    assert len(_started(first)) == 1
+    again = run_cycles(wd, state, cycles=3, api_down=False, start=1_800_000_000.0 + 600)     # reboot 10 min later
+    assert _started(again) == []
+
+
+def test_started_push_returns_after_the_quiet_window(wd, tmp_path):
+    state = tmp_path / "state.json"
+    run_cycles(wd, state, cycles=3, api_down=False)
+    later = run_cycles(wd, state, cycles=3, api_down=False, start=1_800_000_000.0 + 7 * 3600)
+    assert len(_started(later)) == 1

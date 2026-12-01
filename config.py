@@ -64,6 +64,7 @@ STATE_PATH = os.getenv("WATCHDOG_STATE_PATH", "/home/dan/watchdog/state.json")
 STATE_MAX_AGE_SECONDS = int(os.getenv("STATE_MAX_AGE_SECONDS", "900"))   # older saved counters are dropped
 MAX_AUTO_POWER_CYCLES = int(os.getenv("MAX_AUTO_POWER_CYCLES", "2"))      # automatic power cycles per outage
 POWER_CYCLE_REARM_SECONDS = int(os.getenv("POWER_CYCLE_REARM_SECONDS", str(24 * 3600)))
+STARTUP_ALERT_QUIET_SECONDS = int(os.getenv("STARTUP_ALERT_QUIET_SECONDS", str(6 * 3600)))   # at most one "started" push per window
 FINAL_ALERT_REPEAT_SECONDS = int(os.getenv("FINAL_ALERT_REPEAT_SECONDS", str(3 * 3600)))
 
 # --- Per-check confirmed-down thresholds ---
