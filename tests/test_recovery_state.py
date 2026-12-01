@@ -95,3 +95,17 @@ def test_allowance_comes_back_after_the_rearm_period():
 
 def test_a_zero_cap_never_cycles_automatically():
     assert rs.power_cycle_decision(0, 0.0, NOW, 0, 86400) == ("capped", 0)
+
+
+class TestStartAlertDue:
+    def test_never_sent_is_due(self):
+        assert rs.start_alert_due(0.0, 1000.0, 3600)
+
+    def test_recent_is_quiet_old_is_due(self):
+        assert not rs.start_alert_due(1000.0, 1000.0 + 600, 3600)
+        assert rs.start_alert_due(1000.0, 1000.0 + 3600, 3600)
+
+    def test_future_saved_time_is_clamped_so_a_lagging_clock_stays_quiet(self):
+        out = rs.restore({"saved_at": 5000.0, "last_start_alert_at": 9_999_999.0}, 5100.0, 900)
+        assert out["last_start_alert_at"] == 5100.0
+        assert not rs.start_alert_due(out["last_start_alert_at"], 5100.0, 3600)

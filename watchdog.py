@@ -101,6 +101,7 @@ from config import (
     MAX_AUTO_POWER_CYCLES,
     POWER_CYCLE_REARM_SECONDS,
     FINAL_ALERT_REPEAT_SECONDS,
+    STARTUP_ALERT_QUIET_SECONDS,
 )
 import recovery_state
 from server import (
@@ -195,7 +196,6 @@ def run():
     global notified_prefect, notified_watchdog, notified_shelly, notified_cloudflare, notified_ssh, notified_final, notified_maintenance
     start_server()
     log.info("Watchdog starting.")
-    notify("🐕 Watchdog", "Watchdog started.")
 
     # Restore where the last run got to: the Pi can reboot on its own (under-voltage), and a fresh start must not
     # forget what was already tried or alerted.
@@ -210,6 +210,12 @@ def run():
     power_cycles = saved["power_cycles"]
     last_power_cycle_at = saved["last_power_cycle_at"]
     final_alert_at = saved["final_alert_at"]
+    last_start_alert_at = saved["last_start_alert_at"]
+    if recovery_state.start_alert_due(last_start_alert_at, time.time(), STARTUP_ALERT_QUIET_SECONDS):
+        notify("🐕 Watchdog", "Watchdog started.")
+        last_start_alert_at = time.time()
+    else:
+        log.info("Start-up push suppressed: one was sent within the last %s s.", STARTUP_ALERT_QUIET_SECONDS)
     notified_prefect = saved["notified_prefect"]
     notified_watchdog = saved["notified_watchdog"]
     notified_shelly = saved["notified_shelly"]
@@ -473,7 +479,7 @@ def run():
             "cloudflare_failures": cloudflare_failures, "ssh_failures": ssh_failures,
             "prefect_failures": prefect_failures, "last_recovery_at": last_recovery_at,
             "power_cycles": power_cycles, "last_power_cycle_at": last_power_cycle_at,
-            "final_alert_at": final_alert_at, "notified_watchdog": notified_watchdog,
+            "final_alert_at": final_alert_at, "last_start_alert_at": last_start_alert_at, "notified_watchdog": notified_watchdog,
             "notified_prefect": notified_prefect, "notified_shelly": notified_shelly,
             "notified_cloudflare": notified_cloudflare, "notified_ssh": notified_ssh,
             "notified_final": notified_final, "cert_notified": dict(_cert_notified),
