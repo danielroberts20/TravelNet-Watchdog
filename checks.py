@@ -6,6 +6,7 @@ import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
+import json
 import os
 import subprocess
 import time
@@ -56,18 +57,38 @@ def check_shelly() -> tuple[bool, str]:
     except Exception as e:
         return False, str(e)
 
+TAILSCALE_RESTART_MIN_INTERVAL_S = 3600   # never restart the local daemon more than once an hour
+_last_tailscale_restart = float("-inf")
+
+
+def _local_tailscaled_healthy() -> bool:
+    """True when the LOCAL tailscaled reports BackendState 'Running'. Any error counts as unhealthy."""
+    try:
+        result = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10)
+        return json.loads(result.stdout).get("BackendState") == "Running"
+    except Exception:
+        return False
+
+
 def check_tailscale_ping() -> tuple[bool, str]:
-    """Ping TravelNet Pi via Tailscale to confirm it is reachable."""
+    """Ping TravelNet Pi via Tailscale to confirm it is reachable.
+
+    A failed ping usually means TravelNet is down, not that this Pi's tailscaled is broken, so the local
+    daemon is restarted only when it is itself unhealthy, and at most once an hour.
+    """
+    global _last_tailscale_restart
     ok, detail = _do_tailscale_ping()
-    if not ok:
-        # Before reporting failure, attempt to self-heal the local tailscaled daemon
-        try:
-            subprocess.run(["sudo", "systemctl", "restart", "tailscaled"], timeout=30, capture_output=True)
-        except subprocess.TimeoutExpired:
-            pass
-        time.sleep(15)
-        ok, detail = _do_tailscale_ping()  # authoritative result
-    return ok, detail
+    if ok:
+        return ok, detail
+    if _local_tailscaled_healthy() or time.monotonic() - _last_tailscale_restart < TAILSCALE_RESTART_MIN_INTERVAL_S:
+        return ok, detail
+    _last_tailscale_restart = time.monotonic()
+    try:
+        subprocess.run(["sudo", "systemctl", "restart", "tailscaled"], timeout=30, capture_output=True)
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(15)
+    return _do_tailscale_ping()  # authoritative result
 
 def _do_tailscale_ping() -> tuple[bool, str]:
     result = subprocess.run(
@@ -199,8 +220,8 @@ def check_prefect_serve() -> tuple[bool, str]:
         result = subprocess.run(
             [
                 "ssh", "-i", "/home/dan/.ssh/watchdog_id",
-                "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
-                f"{TRAVELNET_SSH_USER}@{TRAVELNET_TAILSCALE_HOST}",
+                "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+                f"{TRAVELNET_SSH_USER}@{TRAVELNET_LAN_HOST}",
                 f"docker exec {PREFECT_WORKER_CONTAINER} "
                 "cat /proc/1/cmdline | tr '\\0' ' ' | grep -q 'deployments' "
                 "&& echo ok || echo dead",
@@ -225,14 +246,34 @@ def _prefect_auth() -> tuple[str, str] | None:
     return user, password
 
 
+FLOW_WINDOW_HOURS = 25
+FLOW_SAMPLE = 50              # most recent finished runs looked at
+FLOW_FAILING_RATIO = 0.8      # this share of a big enough sample failing means "flows are failing"
+FLOW_FAILING_MIN_RUNS = 10
+
+
+def evaluate_flow_runs(runs: list[dict]) -> tuple[bool, str]:
+    """Healthy needs at least one COMPLETED run; a sample that is almost all FAILED/CRASHED is not healthy."""
+    if not runs:
+        return False, f"no finished flow runs in the last {FLOW_WINDOW_HOURS} hours"
+    types = [(r.get("state_type") or str(r.get("state_name", "")).upper()) for r in runs]
+    completed = sum(t == "COMPLETED" for t in types)
+    bad = sum(t in ("FAILED", "CRASHED") for t in types)
+    summary = f"{completed} completed, {bad} failed/crashed in the last {FLOW_WINDOW_HOURS}h"
+    if completed == 0:
+        return False, f"no COMPLETED flow run ({summary})"
+    if len(runs) >= FLOW_FAILING_MIN_RUNS and bad / len(runs) >= FLOW_FAILING_RATIO:
+        return False, f"most recent flow runs are failing ({summary})"
+    return True, summary
+
+
 def check_prefect_recent_flow() -> tuple[bool, str]:
     """
-    Check at least one flow run completed or failed in the last 25 hours.
-    The daily_summary flow runs at 08:00 every day — silence beyond 25 hours
-    means the serve() process is not executing flows even if it is running.
+    Check that scheduled flows are actually succeeding: at least one COMPLETED run in the last 25 hours,
+    and not a sample that is almost entirely FAILED/CRASHED. (A FAILED run used to count as healthy.)
     """
     from datetime import timedelta
-    cutoff = (datetime.now(UTC) - timedelta(hours=25)).strftime(
+    cutoff = (datetime.now(UTC) - timedelta(hours=FLOW_WINDOW_HOURS)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
     try:
@@ -243,7 +284,7 @@ def check_prefect_recent_flow() -> tuple[bool, str]:
                     "state": {"type": {"any_": ["COMPLETED", "FAILED", "CRASHED"]}},
                     "start_time": {"after_": cutoff},
                 },
-                "limit": 1,
+                "limit": FLOW_SAMPLE,
                 "sort": "START_TIME_DESC",
             },
             auth=_prefect_auth(),
@@ -251,11 +292,7 @@ def check_prefect_recent_flow() -> tuple[bool, str]:
         )
         if resp.status_code != 200:
             return False, f"flow_runs endpoint status {resp.status_code}"
-        runs = resp.json()
-        if not runs:
-            return False, "no completed/failed flow runs in the last 25 hours"
-        run = runs[0]
-        return True, f"last run: '{run.get('name')}' state={run.get('state_name')}"
+        return evaluate_flow_runs(resp.json())
     except requests.exceptions.ConnectionError:
         return False, "connection refused"
     except requests.exceptions.Timeout:

@@ -4,7 +4,7 @@ import os
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 
-from config import TRAVELNET_TAILSCALE_HOST, TRAVELNET_SSH_USER
+from config import TRAVELNET_LAN_HOST, TRAVELNET_SSH_USER
 
 MIRROR_CONTAINERS = [
     "travelnet",
@@ -48,7 +48,8 @@ def mirror_travelnet_logs() -> None:
                 "-i", "/home/dan/.ssh/watchdog_id",
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "ConnectTimeout=10",
-                f"{TRAVELNET_SSH_USER}@{TRAVELNET_TAILSCALE_HOST}",
+                "-o", "BatchMode=yes",
+                f"{TRAVELNET_SSH_USER}@{TRAVELNET_LAN_HOST}",
                 f"docker logs --since 6m {container} 2>&1 | tail -200",
             ],
             capture_output=True,
