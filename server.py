@@ -11,6 +11,7 @@ import os
 import threading
 import time
 from log_mirror import MIRROR_LOG_DIR, MIRROR_CONTAINERS
+from logtools import tail_bytes, tail_lines
 import actions as _actions
 from config import WATCHDOG_ADMIN_TOKEN
 
@@ -23,6 +24,10 @@ PICO_IP       = "192.168.0.73"
 PICO_UDP_PORT = 9002
 
 PORT = 9001
+MAX_CONCURRENT_REQUESTS = 8          # beyond this the server answers 503 at once instead of starting more threads
+MIRROR_RESPONSE_MAX_BYTES = 1024 * 1024
+# Manual requests only (the automatic recovery in watchdog.py calls the actions directly and has its own cap).
+ACTION_COOLDOWN_S = {"power-cycle": 600, "reboot-travelnet": 600}
 MAINTENANCE_MAX_SECONDS = 600
 _LOG_PATH = "/home/dan/watchdog/watchdog.log"
 
@@ -53,6 +58,7 @@ def _push_maintenance_to_pico(active: bool) -> None:
 _maintenance_until: float = 0.0
 _maintenance_forced: bool = False
 _lock = threading.Lock()
+_last_started: dict[str, float] = {}     # action name -> when a manual request last started it
 
 _state: dict = {
     "consecutive_failures": 0,
@@ -604,10 +610,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.exists(_LOG_PATH):
                     self._json_response(200, {"lines": [], "file": _LOG_PATH, "error": "Log file not found"})
                     return
-                with open(_LOG_PATH, "r", errors="replace") as f:
-                    all_lines = f.readlines()
-                tail = [l.rstrip("\n") for l in all_lines[-n:]]
-                self._json_response(200, {"lines": tail, "file": _LOG_PATH})
+                self._json_response(200, {"lines": tail_lines(_LOG_PATH, n), "file": _LOG_PATH})
             except Exception as e:
                 self._json_response(500, {"error": str(e), "lines": []})
 
@@ -621,10 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not os.path.exists(_LOG_PATH):
                         self._json_response(200, {"lines": [], "total_lines": 0, "file": "watchdog.log", "error": "Log file not found"})
                         return
-                    with open(_LOG_PATH, "r", errors="replace") as f:
-                        all_lines = f.readlines()
-                    tail = [l.rstrip("\n") for l in all_lines[-lines:]]
-                    self._json_response(200, {"lines": tail, "total_lines": len(all_lines), "file": "watchdog.log"})
+                    self._json_response(200, {"lines": tail_lines(_LOG_PATH, lines), "file": "watchdog.log"})
                 except Exception as e:
                     self._json_response(500, {"error": str(e), "lines": []})
 
@@ -635,10 +635,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 log_path = f"{MIRROR_LOG_DIR}/{container}.log"
                 try:
-                    with open(log_path, "r") as f:
-                        body = f.read().encode()
+                    body, truncated = tail_bytes(log_path, MIRROR_RESPONSE_MAX_BYTES)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    if truncated:
+                        self.send_header("X-Truncated", "1")
                     self.end_headers()
                     self.wfile.write(body)
                 except FileNotFoundError:
@@ -672,11 +674,16 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("confirm") != ["yes"]:
                 self._json_response(400, {"error": "Pass ?confirm=yes to execute"})
                 return
+            name, fn = _ACTION_MAP[action_key]
             with _lock:
                 if _last_action["running"]:
                     self._json_response(409, {"error": "An action is already running"})
                     return
-            name, fn = _ACTION_MAP[action_key]
+                wait = ACTION_COOLDOWN_S.get(name, 0) - (time.time() - _last_started.get(name, 0.0))
+                if wait > 0:
+                    self._json_response(429, {"error": f"{name} was requested recently", "retry_after_seconds": int(wait) + 1})
+                    return
+                _last_started[name] = time.time()
             t = threading.Thread(target=_run_action, args=(name, fn), daemon=True)
             t.start()
             self._json_response(200, {"status": "started", "action": name})
@@ -699,10 +706,36 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that never runs more than MAX_CONCURRENT_REQUESTS at once: extra connections get an
+    immediate 503, so a burst (or a stuck client) cannot exhaust the Pi's memory with threads."""
+    daemon_threads = True
+
+    def __init__(self, *args, max_concurrent: int = MAX_CONCURRENT_REQUESTS, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(max_concurrent)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def start_server():
     if not WATCHDOG_ADMIN_TOKEN:
         logger.warning("WATCHDOG_ADMIN_TOKEN is not set: the control and log routes on port %d will refuse every request", PORT)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = BoundedThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
