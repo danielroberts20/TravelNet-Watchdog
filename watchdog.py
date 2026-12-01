@@ -96,7 +96,13 @@ from config import (
     INTERNET_FAIL_THRESHOLD,
     API_FAIL_THRESHOLD,
     SSH_FAIL_THRESHOLD,
+    STATE_PATH,
+    STATE_MAX_AGE_SECONDS,
+    MAX_AUTO_POWER_CYCLES,
+    POWER_CYCLE_REARM_SECONDS,
+    FINAL_ALERT_REPEAT_SECONDS,
 )
+import recovery_state
 from server import (
     start_server,
     is_maintenance_mode,
@@ -191,14 +197,55 @@ def run():
     log.info("Watchdog starting.")
     notify("🐕 Watchdog", "Watchdog started.")
 
-    consecutive_failures = 0
+    # Restore where the last run got to: the Pi can reboot on its own (under-voltage), and a fresh start must not
+    # forget what was already tried or alerted.
+    saved = recovery_state.restore(recovery_state.load_state(STATE_PATH), time.time(), STATE_MAX_AGE_SECONDS)
+    consecutive_failures = saved["consecutive_failures"]
     consecutive_successes = 0
-    last_recovery_at = 0.0
-    shelly_failures = 0
-    cloudflare_failures = 0
-    ssh_failures = 0
-    prefect_failures = 0
+    last_recovery_at = saved["last_recovery_at"]
+    shelly_failures = saved["shelly_failures"]
+    cloudflare_failures = saved["cloudflare_failures"]
+    ssh_failures = saved["ssh_failures"]
+    prefect_failures = saved["prefect_failures"]
+    power_cycles = saved["power_cycles"]
+    last_power_cycle_at = saved["last_power_cycle_at"]
+    final_alert_at = saved["final_alert_at"]
+    notified_prefect = saved["notified_prefect"]
+    notified_watchdog = saved["notified_watchdog"]
+    notified_shelly = saved["notified_shelly"]
+    notified_cloudflare = saved["notified_cloudflare"]
+    notified_ssh = saved["notified_ssh"]
+    notified_final = saved["notified_final"]
+    _cert_notified.clear()
+    _cert_notified.update(saved["cert_notified"])
+    last_saved: dict = {}
     cycle_count = 0
+    if consecutive_failures or power_cycles:
+        log.info(f"Restored state: failures={consecutive_failures} power_cycles={power_cycles}")
+
+    def _auto_power_cycle(pico_text: str, notify_text: str) -> None:
+        """Power-cycle the Pi, unless the per-outage cap says stop (then alert the owner instead)."""
+        global notified_final
+        nonlocal power_cycles, last_power_cycle_at, last_recovery_at, final_alert_at
+        now_ = time.time()
+        decision, power_cycles = recovery_state.power_cycle_decision(
+            power_cycles, last_power_cycle_at, now_, MAX_AUTO_POWER_CYCLES, POWER_CYCLE_REARM_SECONDS)
+        if decision == "go":
+            _push_to_pico("power_cycle", pico_text)
+            notify("🔌 Watchdog", f"{notify_text} (automatic power cycle {power_cycles} of {MAX_AUTO_POWER_CYCLES})")
+            ok, detail = shelly_power_cycle()
+            log.info(f"Power cycle {power_cycles}/{MAX_AUTO_POWER_CYCLES}: {ok} — {detail}")
+            last_power_cycle_at = now_
+            last_recovery_at = now_
+            return
+        if now_ - final_alert_at > FINAL_ALERT_REPEAT_SECONDS:
+            log.error(f"Power-cycle cap reached ({MAX_AUTO_POWER_CYCLES}) — manual intervention needed.")
+            _push_to_pico("alert", "Manual intervention needed")
+            notify("🆘 Watchdog",
+                   f"TravelNet is still down after {MAX_AUTO_POWER_CYCLES} automatic power cycles. "
+                   "Not cycling again: manual intervention needed.")
+            final_alert_at = now_
+            notified_final = True
 
     while True:
         now = time.time()
@@ -326,12 +373,17 @@ def run():
 
             consecutive_successes += 1
             consecutive_failures = 0
+            if consecutive_successes == RECOVERY_THRESHOLD:
+                # The outage is over, whether or not we alerted about it (we may have been off): re-arm the allowance.
+                power_cycles = 0
+                last_power_cycle_at = 0.0
+                final_alert_at = 0.0
+                notified_final = False
             if consecutive_successes == RECOVERY_THRESHOLD and notified_watchdog:
                 log.info("TravelNet recovered.")
                 _push_to_pico("recovered", "System recovered")
                 notify("✅ TravelNet", f"TravelNet is back online. Healthy for {RECOVERY_THRESHOLD} consecutive cycles.")
                 notified_watchdog = False
-                notified_final = False
                 shelly_failures = 0
                 cloudflare_failures = 0
                 ssh_failures = 0
@@ -379,20 +431,12 @@ def run():
                     elif ssh_confirmed_down and not internet_confirmed_down:
                         if consecutive_failures >= 5:
                             log.warning("SSH confirmed down — power cycling.")
-                            _push_to_pico("power_cycle", "SSH unreachable — power cycling")
-                            notify("🔌 Watchdog", "SSH confirmed down. Power cycling.")
-                            ok, detail = shelly_power_cycle()
-                            log.info(f"Power cycle: {ok} — {detail}")
-                            last_recovery_at = now
+                            _auto_power_cycle("SSH unreachable — power cycling", "SSH confirmed down.")
 
                     elif api_confirmed_down:
                         if consecutive_failures >= 15:
                             log.warning("API confirmed down — Shelly power cycle.")
-                            _push_to_pico("power_cycle", "API still down — power cycling")
-                            notify("🔌 Watchdog", "Attempting power cycle via Shelly.")
-                            ok, detail = shelly_power_cycle()
-                            log.info(f"Power cycle: {ok} — {detail}")
-                            last_recovery_at = now
+                            _auto_power_cycle("API still down — power cycling", "API still down.")
                         elif consecutive_failures >= 10:
                             log.warning("API confirmed down — rebooting via SSH.")
                             _push_to_pico("reboot", "Rebuild failed — rebooting the Pi")
@@ -422,6 +466,21 @@ def run():
                 mirror_travelnet_logs()
             except Exception as e:
                 log.warning(f"Log mirror error: {e}")
+
+        # --- Persist escalation state (only when something changed) ---
+        snapshot = {
+            "consecutive_failures": consecutive_failures, "shelly_failures": shelly_failures,
+            "cloudflare_failures": cloudflare_failures, "ssh_failures": ssh_failures,
+            "prefect_failures": prefect_failures, "last_recovery_at": last_recovery_at,
+            "power_cycles": power_cycles, "last_power_cycle_at": last_power_cycle_at,
+            "final_alert_at": final_alert_at, "notified_watchdog": notified_watchdog,
+            "notified_prefect": notified_prefect, "notified_shelly": notified_shelly,
+            "notified_cloudflare": notified_cloudflare, "notified_ssh": notified_ssh,
+            "notified_final": notified_final, "cert_notified": dict(_cert_notified),
+        }
+        if snapshot != last_saved or cycle_count % 10 == 0:      # a heartbeat every ~10 cycles keeps saved_at fresh
+            if recovery_state.save_state(STATE_PATH, {**snapshot, "saved_at": time.time()}):
+                last_saved = snapshot
 
         # --- Heartbeat and sleep (unconditional) ---
         push_heartbeat(internet_ok, tailscale_ok, api_ok, prefect_healthy, ssh_ok, consecutive_failures)

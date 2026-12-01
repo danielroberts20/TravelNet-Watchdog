@@ -59,6 +59,13 @@ RECOVERY_COOLDOWN_SECONDS = int(os.getenv("RECOVERY_COOLDOWN_SECONDS", "300"))  
 RECOVERY_THRESHOLD = int(os.getenv("RECOVERY_THRESHOLD", "2"))   # consecutive healthy cycles before recovery notification
 PREFECT_ALERT_THRESHOLD = 3   # consecutive failures before alert
 
+# --- Escalation state and the power-cycle cap ---
+STATE_PATH = os.getenv("WATCHDOG_STATE_PATH", "/home/dan/watchdog/state.json")
+STATE_MAX_AGE_SECONDS = int(os.getenv("STATE_MAX_AGE_SECONDS", "900"))   # older saved counters are dropped
+MAX_AUTO_POWER_CYCLES = int(os.getenv("MAX_AUTO_POWER_CYCLES", "2"))      # automatic power cycles per outage
+POWER_CYCLE_REARM_SECONDS = int(os.getenv("POWER_CYCLE_REARM_SECONDS", str(24 * 3600)))
+FINAL_ALERT_REPEAT_SECONDS = int(os.getenv("FINAL_ALERT_REPEAT_SECONDS", str(3 * 3600)))
+
 # --- Per-check confirmed-down thresholds ---
 INTERNET_FAIL_THRESHOLD  = int(os.getenv("INTERNET_FAIL_THRESHOLD",  "2"))
 API_FAIL_THRESHOLD       = int(os.getenv("API_FAIL_THRESHOLD",       "2"))
