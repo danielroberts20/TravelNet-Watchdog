@@ -22,6 +22,7 @@ PREFECT_WORKER_CONTAINER = os.getenv("PREFECT_WORKER_CONTAINER", "prefect-server
 PREFECT_API_AUTH_STRING = os.getenv("PREFECT_API_AUTH_STRING", "")
 TRAVELNET_API_TOKEN = os.getenv("TRAVELNET_API_TOKEN", "")
 TRAVELNET_SSH_USER = os.getenv("TRAVELNET_SSH_USER", "dan")
+WATCHDOG_HEALTHCHECK_IO_PING_URL = os.getenv("WATCHDOG_HEALTHCHECK_IO_PING_URL", "")   # Healthchecks.io dead-man's switch; empty = off
 WATCHDOG_TOKEN = os.getenv("WATCHDOG_TOKEN", "")  # for health checks and notifications
 # Bearer token required by this server's control routes (actions, maintenance mode) and log routes.
 # Separate from WATCHDOG_TOKEN (which TravelNet also holds). Unset = those routes are refused, not open.
