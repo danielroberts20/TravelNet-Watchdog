@@ -1,6 +1,10 @@
 # ── WiFi ──────────────────────────────────────────────────────────────────────
-WIFI_SSID     = "SKY3JTEY"
-WIFI_PASSWORD = "yqNtfnKHxqkm"
+# Credentials live in wifi_secrets.py (not in git): copy wifi_secrets.example.py and fill it in.
+try:
+    from wifi_secrets import WIFI_SSID, WIFI_PASSWORD
+except ImportError:
+    WIFI_SSID = ""
+    WIFI_PASSWORD = ""
 
 # ── API ───────────────────────────────────────────────────────────────────────
 API_URL         = "http://192.168.0.61:8000/metadata/status"

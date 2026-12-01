@@ -7,3 +7,4 @@ certs/
 checks.py
 mirror_logs/
 watchdog.log.*
+pico/wifi_secrets.py
