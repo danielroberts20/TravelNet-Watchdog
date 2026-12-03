@@ -30,11 +30,14 @@ Recovery action decision tree (first matching branch wins)
   SSH confirmed down, internet up
       → at ≥ 5 failures: Shelly power cycle (only remaining option)
 
-  API confirmed down (internet + SSH up)
+  API confirmed down (internet + SSH up), legacy ladder (ACTION_MODE=shadow, the default)
       → at ≥  5 failures: Docker restart via LAN SSH
-      → at ≥  7 failures: Docker rebuild via LAN SSH
       → at ≥ 10 failures: Pi reboot via LAN SSH
       → at ≥ 15 failures: Shelly power cycle
+  ACTION_MODE=live uses ladder.decide_v2 instead: restart the API container (5), restart the stack (8), graceful
+  reboot (11), power cycle (15), all through the restricted SSH gate; recovery is held while the host reports
+  overload and the power cycle is withheld while it reports storage trouble (see ladder.py). In shadow mode the new
+  ladder only logs and pushes what it would have done. The rebuild rung no longer exists in either mode.
 
 All recovery actions are gated by RECOVERY_COOLDOWN_SECONDS between attempts.
 SSH actions use the LAN IP (TRAVELNET_LAN_HOST) exclusively.
@@ -78,7 +81,8 @@ from checks import (
     check_prefect_recent_flow,
     check_cert_expiry,
     )
-from actions import ssh_restart_docker, ssh_rebuild_docker, ssh_reboot_travelnet, shelly_power_cycle
+from actions import (ssh_restart_docker, ssh_reboot_travelnet, shelly_power_cycle,
+                     gate_restart_api, gate_restart_stack, gate_reboot)
 from notify import notify
 from dns_pin import pin_host_to_ip
 from cert_pin import PinnedFingerprintAdapter, leaf_fingerprint_from_file
@@ -103,11 +107,15 @@ from config import (
     POWER_CYCLE_REARM_SECONDS,
     FINAL_ALERT_REPEAT_SECONDS,
     STARTUP_ALERT_QUIET_SECONDS,
+    ACTION_MODE,
+    OVERLOAD_HOLD_SECONDS,
+    HOST_FRESH_SECONDS,
 )
 import healthcheck
 import ladder
 import recovery_state
 from observer import Observer
+from alerting import Issue
 from server import (
     start_server,
     is_maintenance_mode,
@@ -148,6 +156,7 @@ LADDER_CFG = ladder.LadderConfig(
     internet_fail_threshold=INTERNET_FAIL_THRESHOLD,
     api_fail_threshold=API_FAIL_THRESHOLD,
     ssh_fail_threshold=SSH_FAIL_THRESHOLD,
+    overload_hold_seconds=OVERLOAD_HOLD_SECONDS,
 )
 _cert_notified: dict = {}  # cert name → "warn"|"critical"|"expired"|"missing"|None
 
@@ -203,6 +212,20 @@ def push_heartbeat(internet_ok, tailscale_ok, api_ok, prefect_ok, ssh_ok, consec
         log.warning(f"Failed to push heartbeat: {e}")
 
 
+def _note_shadow(legacy: "ladder.Decision", v2: "ladder.Decision", seen: set, push) -> None:
+    """Shadow mode: say what the new ladder would have done instead, once per distinct difference per outage."""
+    if not (v2.action != ladder.NONE or v2.hold or v2.veto):
+        return
+    key = (v2.action, v2.hold, v2.veto)
+    if key in seen:
+        return
+    seen.add(key)
+    what = "withhold the power cycle (storage trouble)" if v2.veto else (
+        "hold recovery (host overloaded)" if v2.hold else f"run {v2.action}")
+    log.info(f"SHADOW: new ladder would {what}; legacy ladder does {legacy.action}.")
+    push("🕶️ Watchdog (shadow)", f"New ladder would {what}; legacy ladder does {legacy.action}. No change made.")
+
+
 def run():
     global notified_prefect, notified_watchdog, notified_shelly, notified_cloudflare, notified_ssh, notified_final, notified_maintenance
     start_server()
@@ -235,6 +258,10 @@ def run():
     notified_final = saved["notified_final"]
     _cert_notified.clear()
     _cert_notified.update(saved["cert_notified"])
+    last_action: str | None = None          # last recovery rung that ran (for per-rung cooldowns); not persisted
+    overload_hold_since: float | None = None
+    hold_cycles = 0                         # cycles spent on hold this outage (discounted when picking the rung)
+    shadow_seen: set = set()
     observer = Observer(notify)
     observer.load(saved["observer"], time.time())
     last_saved: dict = {}
@@ -392,6 +419,11 @@ def run():
 
             consecutive_successes += 1
             consecutive_failures = 0
+            overload_hold_since = None
+            hold_cycles = 0
+            last_action = None
+            shadow_seen.clear()
+            observer.clear_extra()
             if consecutive_successes == RECOVERY_THRESHOLD:
                 # The outage is over, whether or not we alerted about it (we may have been off): re-arm the allowance.
                 power_cycles = 0
@@ -431,30 +463,51 @@ def run():
                 consecutive_failures += 1
                 log.warning(f"TravelNet unhealthy — consecutive failures: {consecutive_failures}")
 
-                decision = ladder.decide(consecutive_failures, now, last_recovery_at, internet_ok, api_ok,
-                                         ssh_ok, ssh_failures, LADDER_CFG)
+                host_view = ladder.host_view(observer.host, now, HOST_FRESH_SECONDS)
+                v2 = ladder.decide_v2(consecutive_failures, now, last_recovery_at, last_action, internet_ok, api_ok,
+                                      ssh_ok, ssh_failures, host_view, overload_hold_since, LADDER_CFG,
+                                      rung_failures=consecutive_failures - hold_cycles)
+                if ACTION_MODE == "live":
+                    decision = v2
+                else:
+                    decision = ladder.decide(consecutive_failures, now, last_recovery_at, internet_ok, api_ok,
+                                             ssh_ok, ssh_failures, LADDER_CFG)
+                    _note_shadow(decision, v2, shadow_seen, notify)
                 if decision.log:
                     log.warning(decision.log)
+                if decision.hold:
+                    hold_cycles += 1
+                    if overload_hold_since is None:
+                        overload_hold_since = now
+                    observer.set_extra(Issue("recovery_hold", "warn", "Recovery on hold",
+                                             "the host reports overload; recovery waits (up to "
+                                             f"{OVERLOAD_HOLD_SECONDS // 60} min) before acting", remind_s=3600))
+                else:
+                    observer.clear_extra("recovery_hold")
+                if decision.veto:
+                    observer.set_extra(Issue("power_cycle_withheld", "critical", "Power cycle withheld",
+                                             "TravelNet is down but the host reports storage trouble, so no automatic "
+                                             "power cycle will run. Decide manually (status page power-cycle button)."))
                 if decision.action == ladder.POWER_CYCLE:
                     _auto_power_cycle(decision.pico, decision.notify)
-                elif decision.action == ladder.REBOOT:
-                    _push_to_pico("reboot", decision.pico)
+                    last_action = decision.action
+                elif decision.action in (ladder.REBOOT, ladder.RESTART, ladder.RESTART_API, ladder.RESTART_STACK):
+                    _push_to_pico("reboot" if decision.action == ladder.REBOOT else "docker_start", decision.pico)
                     notify("🔄 Watchdog", decision.notify)
-                    ok, detail = ssh_reboot_travelnet()
-                    log.info(f"Reboot: {ok} — {detail}")
+                    if decision.action == ladder.REBOOT:
+                        ok, detail = gate_reboot() if ACTION_MODE == "live" else ssh_reboot_travelnet()
+                        log.info(f"Reboot: {ok} — {detail}")
+                    elif decision.action == ladder.RESTART_API:
+                        ok, detail = gate_restart_api()
+                        log.info(f"API container restart: {ok} — {detail}")
+                    elif decision.action == ladder.RESTART_STACK:
+                        ok, detail = gate_restart_stack()
+                        log.info(f"Docker stack restart: {ok} — {detail}")
+                    else:
+                        ok, detail = ssh_restart_docker()
+                        log.info(f"Docker restart: {ok} — {detail}")
                     last_recovery_at = now
-                elif decision.action == ladder.REBUILD:
-                    _push_to_pico("docker_rebuild", decision.pico)
-                    notify("🔄 Watchdog", decision.notify)
-                    ok, detail = ssh_rebuild_docker()
-                    log.info(f"Docker rebuild: {ok} — {detail}")
-                    last_recovery_at = now
-                elif decision.action == ladder.RESTART:
-                    _push_to_pico("docker_start", decision.pico)
-                    notify("🔄 Watchdog", decision.notify)
-                    ok, detail = ssh_restart_docker()
-                    log.info(f"Docker restart: {ok} — {detail}")
-                    last_recovery_at = now
+                    last_action = decision.action
 
         # --- Host observer: readiness, flapping, self-health, reminders (alert-only; must never break the loop) ---
         try:
@@ -516,6 +569,7 @@ def run():
             ssh_detail=ssh_detail,
             certs=cert_results,
             host=observer.host,
+            action_mode=ACTION_MODE,
         )
         time.sleep(CHECK_INTERVAL_SECONDS)
 

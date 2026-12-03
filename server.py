@@ -14,6 +14,7 @@ from log_mirror import MIRROR_LOG_DIR, MIRROR_CONTAINERS
 from logtools import tail_bytes, tail_lines
 import actions as _actions
 import recovery_state
+from notify import notify as _notify
 from config import MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
 
 logger = logging.getLogger(__name__)
@@ -179,6 +180,8 @@ def _run_action(name: str, fn):
             "detail": None,
             "running": True,
         })
+    logger.info("Manual action started: %s", name)
+    _notify("🛠️ Watchdog", f"Manual action started: {name}")
     try:
         ok, detail = fn()
     except Exception as e:
@@ -190,6 +193,8 @@ def _run_action(name: str, fn):
             "detail": detail,
             "running": False,
         })
+    logger.info("Manual action finished: %s ok=%s", name, ok)
+    _notify("🛠️ Watchdog", f"Manual action {name} {'succeeded' if ok else 'FAILED'}: {str(detail)[:200]}")
 
 
 _ACTION_MAP = {

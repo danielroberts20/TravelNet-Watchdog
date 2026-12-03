@@ -57,6 +57,7 @@ class Observer:
         self._host_issues: list[Issue] = []
         self._self_issues: list[Issue] = []
         self.host: dict = {"known": False}
+        self._extra: dict[str, Issue] = {}   # issues raised by the recovery ladder (hold / withheld power cycle)
 
     # -- persistence of what is already announced -----------------------------------------------------------------
     def state(self) -> dict:
@@ -72,6 +73,15 @@ class Observer:
         for key in self.alerts.open:
             self._streak[key] = self._confirm
 
+    def set_extra(self, issue: Issue) -> None:
+        self._extra[issue.key] = issue
+
+    def clear_extra(self, key: str | None = None) -> None:
+        if key is None:
+            self._extra.clear()
+        else:
+            self._extra.pop(key, None)
+
     # -- one loop iteration --------------------------------------------------------------------------------------
     def cycle(self, cycle_count: int, now: float, lan_ok: bool, api_ok: bool, travelnet_healthy: bool,
               maintenance: bool) -> None:
@@ -82,7 +92,8 @@ class Observer:
             self._poll_host(now, api_ok)
         if cycle_count % self._self_cycles == 0:
             self._self_issues = selfcheck.evaluate_self(self._read_throttled(), self._read_disk())
-        active = list({i.key: i for i in list(self._host_issues) + list(self._self_issues)}.values())
+        active = list({i.key: i for i in list(self._host_issues) + list(self._self_issues)
+                       + list(self._extra.values())}.values())
         if self._flap.is_flapping():
             active.append(Issue("flapping", "warn", "TravelNet flapping",
                                 f"{self._flap.transitions} healthy/unhealthy flips in the last "

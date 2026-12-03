@@ -1,4 +1,4 @@
-"""The escalation ladder: pure decision function, pinned against the original inline rules."""
+"""The legacy escalation ladder, pinned against the original inline rules (minus the dropped rebuild rung)."""
 import itertools
 
 import pytest
@@ -28,14 +28,12 @@ def reference(cf, now, last_recovery_at, internet_ok, api_ok, ssh_ok, ssh_failur
             return ("power_cycle", "API still down — power cycling", "API still down.")
         elif cf >= 10:
             return ("reboot", "Rebuild failed — rebooting the Pi", "Attempting reboot via SSH.")
-        elif cf >= 7:
-            return ("docker_rebuild", "Containers failed — rebuilding (few mins)", "Attempting Docker rebuild.")
         elif cf >= 5:
             return ("docker_restart", "Self-healing — restarting containers", "Attempting Docker restart.")
     return ("none", "", "")
 
 
-NAMES = {ladder.NONE: "none", ladder.RESTART: "docker_restart", ladder.REBUILD: "docker_rebuild",
+NAMES = {ladder.NONE: "none", ladder.RESTART: "docker_restart",
          ladder.REBOOT: "reboot", ladder.POWER_CYCLE: "power_cycle"}
 
 
@@ -50,8 +48,8 @@ def test_equivalent_to_original_rules_over_full_grid():
     assert checked == 21 * 5 * 2 * 2 * 2 * 4
 
 
-@pytest.mark.parametrize("cf,action", [(4, "none"), (5, "docker_restart"), (6, "docker_restart"), (7, "docker_rebuild"),
-                                       (9, "docker_rebuild"), (10, "reboot"), (14, "reboot"), (15, "power_cycle"),
+@pytest.mark.parametrize("cf,action", [(4, "none"), (5, "docker_restart"), (6, "docker_restart"), (7, "docker_restart"),
+                                       (9, "docker_restart"), (10, "reboot"), (14, "reboot"), (15, "power_cycle"),
                                        (40, "power_cycle")])
 def test_api_down_escalation(cf, action):
     d = decide(cf, NOW, 0.0, True, False, True, 0, CFG)
@@ -82,4 +80,8 @@ def test_ssh_branch_does_not_fall_through_to_api_branch():
 
 def test_decisions_carry_the_texts_the_loop_sends():
     d = decide(7, NOW, 0.0, True, False, True, 0, CFG)
-    assert d.log == "API confirmed down — rebuilding Docker." and d.pico and d.notify
+    assert d.log == "API confirmed down — restarting Docker." and d.pico and d.notify
+
+
+def test_rebuild_rung_is_gone():
+    assert not hasattr(ladder, "REBUILD") and not hasattr(CFG, "rebuild_at")
