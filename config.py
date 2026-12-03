@@ -79,3 +79,17 @@ CERT_CRITICAL_DAYS = 7    # escalate to critical below this threshold
 CERT_CHECK_PATHS   = [    # (display_name, local_path_on_watchdog_pi)
     ("api.travelnet.dev", "/home/dan/watchdog/certs/api.travelnet.dev.crt"),
 ]
+
+# --- Host observer (readiness polling, flapping, reminders, self-health) ---
+# Dedicated, command-restricted key for the main Pi's tn-watchdog-gate (fallback when the API is down).
+GATE_SSH_KEY = os.getenv("GATE_SSH_KEY", "/home/dan/.ssh/watchdog_gate_id")
+# Healthchecks.io check used as the second alert channel (email): /fail while a critical issue is open.
+ALERT_EMAIL_HC_URL = os.getenv("ALERT_EMAIL_HC_URL", "")          # empty = email channel off
+HOST_POLL_CYCLES = int(os.getenv("HOST_POLL_CYCLES", "3"))         # poll /metadata/readiness every N cycles
+HOST_CONFIRM_POLLS = int(os.getenv("HOST_CONFIRM_POLLS", "2"))     # consecutive bad polls before alerting
+REMINDER_SECONDS = int(os.getenv("REMINDER_SECONDS", str(4 * 3600)))
+SELFCHECK_CYCLES = int(os.getenv("SELFCHECK_CYCLES", "5"))
+FLAP_WINDOW_SECONDS = int(os.getenv("FLAP_WINDOW_SECONDS", "1800"))
+FLAP_MIN_TRANSITIONS = int(os.getenv("FLAP_MIN_TRANSITIONS", "4"))  # healthy<->unhealthy flips in the window
+MAINTENANCE_PATH = os.getenv("WATCHDOG_MAINTENANCE_PATH", "/home/dan/watchdog/maintenance.json")
+HOST_REPORT_STALE_SECONDS = 45 * 60

@@ -94,6 +94,8 @@ def restore(saved: dict, now: float, max_age_seconds: float) -> dict:
             out[key] = value
     for key in ("last_recovery_at", "last_power_cycle_at", "final_alert_at", "last_start_alert_at"):
         out[key] = min(out[key], now)
+    # Which host issues were already announced: kept however old, so a reboot does not re-announce them.
+    out["observer"] = saved.get("observer") if isinstance(saved.get("observer"), dict) else {}
     out["cert_notified"] = saved.get("cert_notified") if isinstance(saved.get("cert_notified"), dict) and not stale else {}
     return out
 

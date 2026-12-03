@@ -106,6 +106,7 @@ from config import (
 )
 import healthcheck
 import recovery_state
+from observer import Observer
 from server import (
     start_server,
     is_maintenance_mode,
@@ -226,6 +227,8 @@ def run():
     notified_final = saved["notified_final"]
     _cert_notified.clear()
     _cert_notified.update(saved["cert_notified"])
+    observer = Observer(notify)
+    observer.load(saved["observer"], time.time())
     last_saved: dict = {}
     cycle_count = 0
     if consecutive_failures or power_cycles:
@@ -467,6 +470,12 @@ def run():
                             log.info(f"Docker restart: {ok} — {detail}")
                             last_recovery_at = now
 
+        # --- Host observer: readiness, flapping, self-health, reminders (alert-only; must never break the loop) ---
+        try:
+            observer.cycle(cycle_count, now, lan_ok, api_ok, travelnet_healthy, is_maintenance_mode())
+        except Exception as e:
+            log.warning(f"Host observer error: {type(e).__name__}: {e}")
+
         # --- Log mirror ---
         cycle_count += 1
         if cycle_count % MIRROR_INTERVAL_CYCLES == 0:
@@ -485,6 +494,7 @@ def run():
             "notified_prefect": notified_prefect, "notified_shelly": notified_shelly,
             "notified_cloudflare": notified_cloudflare, "notified_ssh": notified_ssh,
             "notified_final": notified_final, "cert_notified": dict(_cert_notified),
+            "observer": observer.state(),
         }
         if snapshot != last_saved or cycle_count % 10 == 0:      # a heartbeat every ~10 cycles keeps saved_at fresh
             if recovery_state.save_state(STATE_PATH, {**snapshot, "saved_at": time.time()}):
@@ -519,6 +529,7 @@ def run():
             prefect_detail="",
             ssh_detail=ssh_detail,
             certs=cert_results,
+            host=observer.host,
         )
         time.sleep(CHECK_INTERVAL_SECONDS)
 
