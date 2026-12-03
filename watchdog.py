@@ -105,6 +105,7 @@ from config import (
     STARTUP_ALERT_QUIET_SECONDS,
 )
 import healthcheck
+import ladder
 import recovery_state
 from observer import Observer
 from server import (
@@ -141,6 +142,13 @@ notified_cloudflare = False
 notified_ssh = False
 notified_final = False
 notified_maintenance = False
+
+LADDER_CFG = ladder.LadderConfig(
+    cooldown_seconds=RECOVERY_COOLDOWN_SECONDS,
+    internet_fail_threshold=INTERNET_FAIL_THRESHOLD,
+    api_fail_threshold=API_FAIL_THRESHOLD,
+    ssh_fail_threshold=SSH_FAIL_THRESHOLD,
+)
 _cert_notified: dict = {}  # cert name → "warn"|"critical"|"expired"|"missing"|None
 
 
@@ -423,52 +431,30 @@ def run():
                 consecutive_failures += 1
                 log.warning(f"TravelNet unhealthy — consecutive failures: {consecutive_failures}")
 
-                cooldown_elapsed = (now - last_recovery_at) > RECOVERY_COOLDOWN_SECONDS
-
-                if consecutive_failures == FAILURE_THRESHOLD_LADDER[0] and not notified_watchdog:
-                    log.warning("Threshold reached — alerting.")
-                    _push_to_pico("alert", "API unreachable — Watchdog is monitoring")
-                    notify("⚠️ Watchdog", f"TravelNet is not responding. ({consecutive_failures} failures)")
-                    notified_watchdog = True
-
-                if cooldown_elapsed:
-                    internet_confirmed_down = not internet_ok and consecutive_failures >= INTERNET_FAIL_THRESHOLD
-                    api_confirmed_down      = not api_ok      and consecutive_failures >= API_FAIL_THRESHOLD
-                    ssh_confirmed_down      = not ssh_ok      and ssh_failures         >= SSH_FAIL_THRESHOLD
-
-                    if internet_confirmed_down:
-                        log.warning("Internet confirmed down — skipping recovery actions.")
-
-                    elif ssh_confirmed_down and not internet_confirmed_down:
-                        if consecutive_failures >= 5:
-                            log.warning("SSH confirmed down — power cycling.")
-                            _auto_power_cycle("SSH unreachable — power cycling", "SSH confirmed down.")
-
-                    elif api_confirmed_down:
-                        if consecutive_failures >= 15:
-                            log.warning("API confirmed down — Shelly power cycle.")
-                            _auto_power_cycle("API still down — power cycling", "API still down.")
-                        elif consecutive_failures >= 10:
-                            log.warning("API confirmed down — rebooting via SSH.")
-                            _push_to_pico("reboot", "Rebuild failed — rebooting the Pi")
-                            notify("🔄 Watchdog", "Attempting reboot via SSH.")
-                            ok, detail = ssh_reboot_travelnet()
-                            log.info(f"Reboot: {ok} — {detail}")
-                            last_recovery_at = now
-                        elif consecutive_failures >= 7:
-                            log.warning("API confirmed down — rebuilding Docker.")
-                            _push_to_pico("docker_rebuild", "Containers failed — rebuilding (few mins)")
-                            notify("🔄 Watchdog", "Attempting Docker rebuild.")
-                            ok, detail = ssh_rebuild_docker()
-                            log.info(f"Docker rebuild: {ok} — {detail}")
-                            last_recovery_at = now
-                        elif consecutive_failures >= 5:
-                            log.warning("API confirmed down — restarting Docker.")
-                            _push_to_pico("docker_start", "Self-healing — restarting containers")
-                            notify("🔄 Watchdog", "Attempting Docker restart.")
-                            ok, detail = ssh_restart_docker()
-                            log.info(f"Docker restart: {ok} — {detail}")
-                            last_recovery_at = now
+                decision = ladder.decide(consecutive_failures, now, last_recovery_at, internet_ok, api_ok,
+                                         ssh_ok, ssh_failures, LADDER_CFG)
+                if decision.log:
+                    log.warning(decision.log)
+                if decision.action == ladder.POWER_CYCLE:
+                    _auto_power_cycle(decision.pico, decision.notify)
+                elif decision.action == ladder.REBOOT:
+                    _push_to_pico("reboot", decision.pico)
+                    notify("🔄 Watchdog", decision.notify)
+                    ok, detail = ssh_reboot_travelnet()
+                    log.info(f"Reboot: {ok} — {detail}")
+                    last_recovery_at = now
+                elif decision.action == ladder.REBUILD:
+                    _push_to_pico("docker_rebuild", decision.pico)
+                    notify("🔄 Watchdog", decision.notify)
+                    ok, detail = ssh_rebuild_docker()
+                    log.info(f"Docker rebuild: {ok} — {detail}")
+                    last_recovery_at = now
+                elif decision.action == ladder.RESTART:
+                    _push_to_pico("docker_start", decision.pico)
+                    notify("🔄 Watchdog", decision.notify)
+                    ok, detail = ssh_restart_docker()
+                    log.info(f"Docker restart: {ok} — {detail}")
+                    last_recovery_at = now
 
         # --- Host observer: readiness, flapping, self-health, reminders (alert-only; must never break the loop) ---
         try:
