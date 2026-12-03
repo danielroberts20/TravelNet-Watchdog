@@ -100,3 +100,9 @@ HOST_REPORT_STALE_SECONDS = 45 * 60
 ACTION_MODE = "live" if os.getenv("ACTION_MODE", "shadow").strip().lower() == "live" else "shadow"
 OVERLOAD_HOLD_SECONDS = int(os.getenv("OVERLOAD_HOLD_SECONDS", "1200"))
 HOST_FRESH_SECONDS = int(os.getenv("HOST_FRESH_SECONDS", "600"))
+
+# Which SSH key/path the Watchdog uses to reach the main Pi for its checks, log mirror and manual/legacy actions.
+# "legacy" (default): the original full-shell key. "gate": only the restricted tn-watchdog-gate key and its fixed
+# verbs (ping, check-prefect-serve, logs <container>, restart-stack, rebuild-stack, reboot-graceful, ...).
+# Flip to "gate" only after the gate on the main Pi has the read-only verbs; then the old key can be removed.
+SSH_TRANSPORT = "gate" if os.getenv("SSH_TRANSPORT", "legacy").strip().lower() == "gate" else "legacy"

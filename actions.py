@@ -5,6 +5,7 @@ Recovery actions. All return (bool, str) — (succeeded, detail).
 import time
 import subprocess
 import requests
+import transport
 from wakeonlan import send_magic_packet
 from datetime import datetime, timezone
 from config import (
@@ -20,6 +21,8 @@ from config import (
 
 
 def ssh_restart_docker() -> tuple[bool, str]:
+    if transport.using_gate():
+        return gate_restart_stack()
     try:
         result = subprocess.run(
             [
@@ -41,6 +44,8 @@ def ssh_restart_docker() -> tuple[bool, str]:
 
 def ssh_rebuild_docker() -> tuple[bool, str]:
     """SSH into TravelNet Pi and rebuild Docker containers."""
+    if transport.using_gate():
+        return gate_rebuild()
     try:
         result = subprocess.run(
             [
@@ -60,6 +65,8 @@ def ssh_rebuild_docker() -> tuple[bool, str]:
         return False, f"Unexpected error: {e}"
 
 def ssh_reboot_travelnet() -> tuple[bool, str]:
+    if transport.using_gate():
+        return gate_reboot()
     try:
         result = subprocess.run(
             [
@@ -146,6 +153,10 @@ def _gate(verb: str, timeout: int) -> tuple[bool, str]:
 
 def gate_restart_stack() -> tuple[bool, str]:
     return _gate("restart-stack", 150)
+
+
+def gate_rebuild() -> tuple[bool, str]:
+    return _gate("rebuild-stack", 660)
 
 
 def gate_reboot() -> tuple[bool, str]:

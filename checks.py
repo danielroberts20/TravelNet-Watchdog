@@ -12,6 +12,7 @@ import subprocess
 import time
 from datetime import datetime, UTC
 import requests
+import transport
 from config import (
     INTERNET_CHECK_HOST,
     TRAVELNET_API_URL,
@@ -164,7 +165,7 @@ def check_ssh() -> tuple[bool, bool, str]:
     Returns (tailscale_ok, lan_ok, detail).
     """
     ssh_cmd = [
-        "ssh", "-i", "/home/dan/.ssh/watchdog_id",
+        "ssh", "-i", transport.ssh_key(),
         "-o", "ConnectTimeout=5",
         "-o", "StrictHostKeyChecking=no",
         "-o", "BatchMode=yes",
@@ -173,7 +174,7 @@ def check_ssh() -> tuple[bool, bool, str]:
     def _try(host: str) -> bool:
         try:
             result = subprocess.run(
-                ssh_cmd + [f"{TRAVELNET_SSH_USER}@{host}", "echo ok"],
+                ssh_cmd + [f"{TRAVELNET_SSH_USER}@{host}", "ping" if transport.using_gate() else "echo ok"],
                 capture_output=True,
                 timeout=15,
             )
@@ -216,15 +217,17 @@ def check_prefect_serve() -> tuple[bool, str]:
     With Prefect serve() there is no worker — deployments.py IS the scheduler.
     If this process is dead, no scheduled flows will run.
     """
+    remote = ("check-prefect-serve" if transport.using_gate() else
+              f"docker exec {PREFECT_WORKER_CONTAINER} "
+              "cat /proc/1/cmdline | tr '\\0' ' ' | grep -q 'deployments' "
+              "&& echo ok || echo dead")
     try:
         result = subprocess.run(
             [
-                "ssh", "-i", "/home/dan/.ssh/watchdog_id",
+                "ssh", "-i", transport.ssh_key(),
                 "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
                 f"{TRAVELNET_SSH_USER}@{TRAVELNET_LAN_HOST}",
-                f"docker exec {PREFECT_WORKER_CONTAINER} "
-                "cat /proc/1/cmdline | tr '\\0' ' ' | grep -q 'deployments' "
-                "&& echo ok || echo dead",
+                remote,
             ],
             capture_output=True,
             timeout=30,
