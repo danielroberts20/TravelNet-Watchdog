@@ -48,7 +48,7 @@ def sequence(wd, state_path, cycles, ssh_down=False):
         "_push_to_pico": lambda *a, **k: None, "_push_maintenance_to_pico": lambda *a, **k: None,
         "is_maintenance_mode": lambda: False, "is_maintenance_forced": lambda: False,
         "clear_maintenance_mode": lambda: None, "shelly_power_cycle": rec("power_cycle"),
-        "ssh_restart_docker": rec("restart"), "ssh_rebuild_docker": rec("rebuild"), "ssh_reboot_travelnet": rec("reboot"),
+        "ssh_restart_docker": rec("restart"), "ssh_reboot_travelnet": rec("reboot"),
     }
     ctxs = [patch.object(wd, k, v) for k, v in patches.items()]
     for c in ctxs:

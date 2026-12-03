@@ -15,6 +15,7 @@ from config import (
     PC_MAC,
     PC_TAILSCALE_HOST,
     PC_SSH_USER,
+    GATE_SSH_KEY,
 )
 
 
@@ -125,3 +126,36 @@ def shutdown_pc() -> tuple[bool, str]:
     )
     ok = result.returncode == 0
     return ok, result.stdout.decode().strip() or result.stderr.decode().strip()
+
+
+# --- Gate transport: the restricted key + forced command on the main Pi (tn-watchdog-gate). Only these verbs exist.
+
+def _gate(verb: str, timeout: int) -> tuple[bool, str]:
+    try:
+        result = subprocess.run(
+            ["ssh", "-i", GATE_SSH_KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+             "-o", "StrictHostKeyChecking=no", f"{TRAVELNET_SSH_USER}@{TRAVELNET_LAN_HOST}", verb],
+            capture_output=True, text=True, timeout=timeout)
+        detail = (result.stdout.strip() or result.stderr.strip())[-300:]
+        return result.returncode == 0, detail or f"exit {result.returncode}"
+    except subprocess.TimeoutExpired:
+        return False, "SSH command timed out"
+    except Exception as e:
+        return False, f"Unexpected error: {e}"
+
+
+def gate_restart_stack() -> tuple[bool, str]:
+    return _gate("restart-stack", 150)
+
+
+def gate_reboot() -> tuple[bool, str]:
+    return _gate("reboot-graceful", 90)
+
+
+def gate_restart_api() -> tuple[bool, str]:
+    """Restart the API container; if that fails (for example the container is gone), bring the whole stack up."""
+    ok, detail = _gate("restart-container travelnet", 150)
+    if ok:
+        return True, f"container restarted: {detail}"
+    ok2, detail2 = gate_restart_stack()
+    return ok2, f"container restart failed ({detail}); stack restart: {detail2}"

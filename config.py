@@ -93,3 +93,10 @@ FLAP_WINDOW_SECONDS = int(os.getenv("FLAP_WINDOW_SECONDS", "1800"))
 FLAP_MIN_TRANSITIONS = int(os.getenv("FLAP_MIN_TRANSITIONS", "4"))  # healthy<->unhealthy flips in the window
 MAINTENANCE_PATH = os.getenv("WATCHDOG_MAINTENANCE_PATH", "/home/dan/watchdog/maintenance.json")
 HOST_REPORT_STALE_SECONDS = 45 * 60
+
+# --- Recovery mode ---
+# "shadow" (default): the legacy ladder and the old SSH key drive recovery; the new ladder only logs/pushes what it
+# would have done. "live": the new ladder, the restricted gate key, overload hold and storage-trouble veto.
+ACTION_MODE = "live" if os.getenv("ACTION_MODE", "shadow").strip().lower() == "live" else "shadow"
+OVERLOAD_HOLD_SECONDS = int(os.getenv("OVERLOAD_HOLD_SECONDS", "1200"))
+HOST_FRESH_SECONDS = int(os.getenv("HOST_FRESH_SECONDS", "600"))
