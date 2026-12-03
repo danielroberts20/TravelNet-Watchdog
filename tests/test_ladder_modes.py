@@ -19,7 +19,7 @@ class Stop(Exception):
     pass
 
 
-def drive(wd, state_path, cycles, mode, host=None, ssh_down=False):
+def drive(wd, state_path, cycles, mode, host=None, ssh_down=False, api_up_after=None):
     seen, pushes = [], []
     clock = {"t": 1_800_000_000.0, "cycle": 0}
 
@@ -55,7 +55,8 @@ def drive(wd, state_path, cycles, mode, host=None, ssh_down=False):
         "ACTION_MODE": mode, "Observer": FakeObserver,
         "start_server": lambda: None, "check_internet": lambda: (True, "ok"),
         "check_lan_ping": lambda: (True, "ok"), "check_tailscale_ping": lambda: (True, "ok"),
-        "check_api": lambda: (False, "stub"), "check_shelly": lambda: (True, "ok"),
+        "check_api": lambda: ((api_up_after is not None and clock["cycle"] >= api_up_after), "stub"),
+        "check_shelly": lambda: (True, "ok"),
         "check_cloudflare": lambda: (True, "ok"), "check_ssh": lambda: ((not ssh_down),) * 2 + ("stub",),
         "check_prefect_server": lambda: (True, "ok"), "check_prefect_serve": lambda: (True, "ok"),
         "check_prefect_recent_flow": lambda: (True, "ok"), "check_cert_expiry": lambda: [],
@@ -129,3 +130,27 @@ def test_live_with_unknown_host_behaves_like_a_normal_outage(wd, tmp_path):
 def test_live_gate_failure_is_logged_and_the_ladder_continues(wd, tmp_path):
     seen, _ = drive(wd, tmp_path / "s.json", 14, "live", host=host())
     assert [n for _, n in seen][:2] == ["gate_api", "gate_stack"]
+
+
+# ---- the outage alert (3 failures) and the recovery push: a refactor once deleted the alert block silently ----
+
+@pytest.mark.parametrize("mode", ["shadow", "live"])
+def test_not_responding_alert_is_sent_once_at_three_failures(wd, tmp_path, mode):
+    _, pushes = drive(wd, tmp_path / "s.json", 12, mode, host=host())
+    alerts = [b for t, b in pushes if t == "⚠️ Watchdog"]
+    assert alerts == ["TravelNet is not responding. (3 failures)"]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "live"])
+def test_recovery_push_follows_an_alerted_outage_exactly_once(wd, tmp_path, mode):
+    _, pushes = drive(wd, tmp_path / "s.json", 16, mode, host=host(), api_up_after=8)
+    titles = [t for t, _ in pushes]
+    assert titles.count("⚠️ Watchdog") == 1
+    assert titles.count("✅ TravelNet") == 1
+    assert titles.index("⚠️ Watchdog") < titles.index("✅ TravelNet")
+
+
+@pytest.mark.parametrize("mode", ["shadow", "live"])
+def test_a_blip_shorter_than_the_threshold_alerts_nobody(wd, tmp_path, mode):
+    _, pushes = drive(wd, tmp_path / "s.json", 8, mode, host=host(), api_up_after=2)
+    assert not [t for t, _ in pushes if t in ("⚠️ Watchdog", "✅ TravelNet")]
