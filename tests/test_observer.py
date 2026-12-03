@@ -122,13 +122,39 @@ def test_decode_throttled_bits():
     assert not any(selfcheck.decode_throttled(0).values())
 
 
-def test_self_power_now_vs_history_vs_ok():
+def test_self_power_is_one_quiet_issue_whatever_the_flags():
     (now_issue,) = selfcheck.evaluate_self(0x5, None)
-    assert now_issue.key == "self_power" and now_issue.remind_s == 86400
     (hist,) = selfcheck.evaluate_self(0x50000, None)
-    assert hist.key == "self_power_history" and hist.announce_resolved is False
+    for i in (now_issue, hist):
+        assert i.key == "self_power" and i.remind_s == 86400 and i.announce_resolved is False
+    assert "right now" in now_issue.text and "since boot" in hist.text
     assert selfcheck.evaluate_self(0, (10**10, 10**11)) == []
     assert selfcheck.evaluate_self(None, None) == []
+
+
+def test_flickering_power_flags_send_one_push_not_a_stream():
+    flags = iter([0x50005, 0x50000, 0x50005, 0x50000, 0x50005, 0x50001, 0x50000, 0x50004, 0x50000, 0x50005])
+    sent = []
+    obs = Observer(lambda t, b: sent.append((t, b)), fetch_api=lambda: None, fetch_gate=lambda now: None,
+                   read_throttled=lambda: next(flags), read_disk=lambda: (10**10, 10**11),
+                   email_fail_fn=lambda b: None, email_clear_fn=lambda: None,
+                   poll_cycles=1000, confirm_polls=2, self_cycles=1)
+    for i in range(10):
+        obs.cycle(i, NOW + i * 300, True, True, True, False)
+    assert len(sent) == 1 and "Watchdog Pi power" in sent[0][1]
+    assert not any("Resolved" in b for _, b in sent)
+
+
+def test_power_flag_clearing_after_a_reboot_is_silent():
+    sent = []
+    obs = Observer(lambda t, b: sent.append((t, b)), fetch_api=lambda: None, fetch_gate=lambda now: None,
+                   read_throttled=lambda: 0x50000, read_disk=lambda: (10**10, 10**11),
+                   email_fail_fn=lambda b: None, email_clear_fn=lambda: None,
+                   poll_cycles=1000, confirm_polls=2, self_cycles=1)
+    obs.cycle(1, NOW, True, True, True, False)
+    obs._read_throttled = lambda: 0
+    obs.cycle(2, NOW + 300, True, True, True, False)
+    assert len(sent) == 1                                   # the alert only; no "resolved" push
 
 
 def test_self_disk_low_by_bytes_and_fraction():

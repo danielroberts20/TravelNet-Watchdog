@@ -42,14 +42,18 @@ def evaluate_self(throttled: int | None, disk: tuple[int, int] | None) -> list[I
     issues: list[Issue] = []
     if throttled is not None:
         t = decode_throttled(throttled)
+        # ONE issue key whatever the flags say: an unstable supply flips between "now" and "since boot" every few
+        # minutes, and two keys meant a "resolved" plus a new alert on every flip. The text may change silently;
+        # reminders are daily and there is no "resolved" push (the history flag only clears at the next reboot).
         if t["undervoltage_now"] or t["throttled_now"]:
-            issues.append(Issue("self_power", "warn", "Watchdog Pi power",
-                                f"under-voltage/throttled right now (flags {throttled:#x}); check its power supply",
-                                remind_s=DAY))
+            text = f"under-voltage/throttled right now (flags {throttled:#x}); check its power supply"
         elif t["undervoltage_occurred"]:
-            issues.append(Issue("self_power_history", "warn", "Watchdog Pi power",
-                                f"under-voltage occurred since boot (flags {throttled:#x}); check its power supply",
-                                remind_s=DAY, announce_resolved=False))
+            text = f"under-voltage occurred since boot (flags {throttled:#x}); check its power supply"
+        else:
+            text = ""
+        if text:
+            issues.append(Issue("self_power", "warn", "Watchdog Pi power", text, remind_s=DAY,
+                                announce_resolved=False))
     if disk is not None:
         free, total = disk
         if free < MIN_FREE_BYTES or (total and free / total < MIN_FREE_FRACTION):
