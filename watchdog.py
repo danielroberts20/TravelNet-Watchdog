@@ -463,6 +463,12 @@ def run():
                 consecutive_failures += 1
                 log.warning(f"TravelNet unhealthy — consecutive failures: {consecutive_failures}")
 
+                if consecutive_failures == FAILURE_THRESHOLD_LADDER[0] and not notified_watchdog:
+                    log.warning("Threshold reached — alerting.")
+                    _push_to_pico("alert", "API unreachable — Watchdog is monitoring")
+                    notify("⚠️ Watchdog", f"TravelNet is not responding. ({consecutive_failures} failures)")
+                    notified_watchdog = True
+
                 host_view = ladder.host_view(observer.host, now, HOST_FRESH_SECONDS)
                 v2 = ladder.decide_v2(consecutive_failures, now, last_recovery_at, last_action, internet_ok, api_ok,
                                       ssh_ok, ssh_failures, host_view, overload_hold_since, LADDER_CFG,
