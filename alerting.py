@@ -9,8 +9,11 @@ currently-confirmed issues each cycle and decides what to send:
 Email channel = a Healthchecks.io check: `/fail` while any critical issue is open, a plain ping once none are.
 All I/O is injected, so this is unit-tested without a network.
 """
+import logging
 from dataclasses import dataclass
 from typing import Callable
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -75,12 +78,16 @@ class AlertManager:
         for key in [k for k in self.open if k not in keys]:
             st = self.open.pop(key)
             if st["announce"]:
+                log.info("Alert resolved: %s", key)
                 self._notify("✅ Host", f"Resolved: {st['title']} (was open {_fmt_duration(now - st['first'])})")
+            else:
+                log.info("Alert cleared (no push): %s", key)
         self._sync_email()
 
     def _send(self, issue: Issue, reminder: bool, open_for: float = 0.0) -> None:
         icon = "🚨" if issue.severity == "critical" else "⚠️"
         prefix = f"Still open ({_fmt_duration(open_for)}): " if reminder else ""
+        log.info("Alert %s: %s (%s)", "reminder" if reminder else "new", issue.key, issue.severity)
         self._notify(f"{icon} Host", f"{prefix}{issue.title}: {issue.text}")
         if issue.severity == "critical":
             self._email_fail(f"{prefix}{issue.title}: {issue.text}")
