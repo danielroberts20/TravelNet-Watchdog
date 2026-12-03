@@ -1,0 +1,362 @@
+"""Host observer: alert manager, flapping, self-health, readiness evaluation, maintenance persistence."""
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+import host_monitor as hm
+import recovery_state
+import selfcheck
+from alerting import AlertManager, Issue
+from flap import FlapDetector
+from observer import Observer
+
+NOW = 1_800_000_000.0
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------- AlertManager ----------------
+
+def make_manager(remind=100):
+    sent, fails, clears = [], [], []
+    m = AlertManager(lambda t, b: sent.append((t, b)), fails.append, lambda: clears.append(1), remind)
+    return m, sent, fails, clears
+
+
+def test_new_issue_notifies_once_and_not_again():
+    m, sent, _, _ = make_manager()
+    issue = Issue("k", "warn", "Title", "text")
+    m.update([issue], NOW)
+    m.update([issue], NOW + 10)
+    assert len(sent) == 1 and "Title: text" in sent[0][1]
+
+
+def test_reminder_after_interval_with_duration():
+    m, sent, _, _ = make_manager(remind=100)
+    issue = Issue("k", "warn", "Title", "text")
+    m.update([issue], NOW)
+    m.update([issue], NOW + 99)
+    m.update([issue], NOW + 150)
+    assert len(sent) == 2 and sent[1][1].startswith("Still open (2 min)")
+
+
+def test_per_issue_remind_overrides_default():
+    m, sent, _, _ = make_manager(remind=1000)
+    issue = Issue("k", "warn", "T", "x", remind_s=10)
+    m.update([issue], NOW)
+    m.update([issue], NOW + 11)
+    assert len(sent) == 2
+
+
+def test_resolved_notice_and_silent_resolution():
+    m, sent, _, _ = make_manager()
+    m.update([Issue("a", "warn", "A", "x"), Issue("b", "warn", "B", "x", announce_resolved=False)], NOW)
+    sent.clear()
+    m.update([], NOW + 3600)
+    assert len(sent) == 1 and "Resolved: A" in sent[0][1] and "1 h" in sent[0][1]
+
+
+def test_critical_goes_to_email_and_clears_when_resolved():
+    m, sent, fails, clears = make_manager()
+    m.update([Issue("c", "critical", "Disk", "full")], NOW)
+    assert fails == ["Disk: full"] and m.email_down
+    m.update([Issue("c", "critical", "Disk", "full")], NOW + 1)
+    assert len(fails) == 1
+    m.update([], NOW + 2)
+    assert clears == [1] and not m.email_down
+
+
+def test_warn_never_emails():
+    m, _, fails, clears = make_manager()
+    m.update([Issue("w", "warn", "W", "x")], NOW)
+    m.update([], NOW + 1)
+    assert fails == [] and clears == []
+
+
+def test_state_roundtrip_prevents_reannouncing_and_clamps_future_times():
+    m, sent, _, _ = make_manager()
+    issue = Issue("k", "critical", "T", "x")
+    m.update([issue], NOW)
+    saved = json.loads(json.dumps(m.state()))
+    m2, sent2, fails2, _ = make_manager()
+    m2.load(saved, NOW - 1000)          # clock went backwards: times clamp to "now"
+    assert m2.open["k"]["first"] == NOW - 1000 and m2.email_down
+    m2.update([issue], NOW - 999)
+    assert sent2 == [] and fails2 == []
+
+
+def test_load_ignores_garbage():
+    m, *_ = make_manager()
+    m.load({"open": {"k": "nope"}, "email_down": "x"}, NOW)
+    assert m.open == {}
+
+
+# ---------------- FlapDetector ----------------
+
+def test_flapping_detected_and_expires():
+    f = FlapDetector(1800, 4)
+    for i, ok in enumerate([True, False, True, False, True]):
+        f.observe(ok, NOW + i * 60)
+    assert f.is_flapping() and f.transitions == 4
+    f.observe(True, NOW + 4000)
+    assert not f.is_flapping()
+
+
+def test_steady_states_do_not_flap():
+    f = FlapDetector(1800, 4)
+    for i in range(20):
+        f.observe(False, NOW + i * 60)
+    assert not f.is_flapping()
+
+
+# ---------------- selfcheck ----------------
+
+def test_decode_throttled_bits():
+    t = selfcheck.decode_throttled(0x50005)
+    assert t["undervoltage_now"] and t["throttled_now"] and t["undervoltage_occurred"] and t["throttled_occurred"]
+    assert not any(selfcheck.decode_throttled(0).values())
+
+
+def test_self_power_now_vs_history_vs_ok():
+    (now_issue,) = selfcheck.evaluate_self(0x5, None)
+    assert now_issue.key == "self_power" and now_issue.remind_s == 86400
+    (hist,) = selfcheck.evaluate_self(0x50000, None)
+    assert hist.key == "self_power_history" and hist.announce_resolved is False
+    assert selfcheck.evaluate_self(0, (10**10, 10**11)) == []
+    assert selfcheck.evaluate_self(None, None) == []
+
+
+def test_self_disk_low_by_bytes_and_fraction():
+    assert selfcheck.evaluate_self(0, (100 * 1024 * 1024, 10**12))[0].key == "self_disk"
+    assert selfcheck.evaluate_self(0, (5 * 10**9, 10**11))[0].key == "self_disk"
+
+
+def test_read_throttled_parses_and_tolerates_missing_tool():
+    run = lambda *a, **k: SimpleNamespace(stdout="throttled=0x50005\n")
+    assert selfcheck.read_throttled(run) == 0x50005
+    assert selfcheck.read_throttled(MagicMock(side_effect=FileNotFoundError)) is None
+
+
+def test_clock_skew():
+    assert selfcheck.clock_skew_issue(500)[0].key == "self_clock"
+    assert selfcheck.clock_skew_issue(-500)[0].key == "self_clock"
+    assert selfcheck.clock_skew_issue(5) == [] and selfcheck.clock_skew_issue(None) == []
+
+
+# ---------------- host_monitor ----------------
+
+CLOCK = {"now": NOW}       # the fake "TravelNet Pi" clock follows the cycle time, so skew stays at 0
+
+
+def readiness(**over):
+    base = {"ready": True, "reasons": [], "db_write": {"ok": True}, "hdd_mounted": {"ok": True},
+            "disk": {"ok": True, "free_mb": 9000},
+            "host_report": {"state": "ok", "age_seconds": 60, "report": {"status": "ok", "alerts": [], "metrics": {}}},
+            "generated_at": iso(CLOCK["now"])}
+    base.update(over)
+    return base
+
+
+def test_evaluate_healthy_is_empty():
+    assert hm.evaluate(readiness()) == []
+
+
+def test_evaluate_each_failure():
+    keys = {i.key: i for i in hm.evaluate(readiness(
+        db_write={"ok": False, "error": "locked"}, hdd_mounted={"ok": False}, disk={"ok": False, "free_mb": 100}))}
+    assert set(keys) == {"db_write", "hdd", "disk_low"} and all(i.severity == "critical" for i in keys.values())
+    assert "locked" in keys["db_write"].text and "100 MB" in keys["disk_low"].text
+
+
+def test_evaluate_host_report_states():
+    for state in ("missing", "stale", "unreadable"):
+        (i,) = hm.evaluate(readiness(host_report={"state": state, "age_seconds": 3600}))
+        assert i.key == "host_report" and i.severity == "warn"
+    rep = {"status": "critical", "alerts": [{"title": "SMART", "critical": True}, {"title": "RAM", "critical": False}]}
+    (i,) = hm.evaluate(readiness(host_report={"state": "critical", "report": rep}))
+    assert i.key == "host_critical" and "SMART" in i.text and "RAM" not in i.text
+
+
+def test_evaluate_overloaded_mentions_waiting():
+    rep = {"status": "ok", "overloaded": True, "metrics": {"load5": 26.5, "cpus": 4, "swap_pct": 100}}
+    (i,) = hm.evaluate(readiness(host_report={"state": "ok", "report": rep}))
+    assert i.key == "overloaded" and "26.5" in i.text and "wait" in i.text
+
+
+def test_evaluate_gate_payload_without_api_fields_is_not_flagged():
+    assert hm.evaluate({"ready": None, "host_report": {"state": "ok", "report": {"status": "ok"}}}) == []
+
+
+def test_summary_exposes_veto_inputs():
+    rep = {"status": "critical", "storage_trouble": True, "overloaded": True, "metrics": {"load5": 9}}
+    s = hm.summary(readiness(host_report={"state": "critical", "report": rep}), NOW, "api")
+    assert s["known"] and s["storage_trouble"] and s["overloaded"] and s["source"] == "api"
+    assert hm.summary(None, NOW, "gate") == {"known": False, "polled_at": NOW, "source": "gate"}
+
+
+def test_report_state_staleness():
+    rep = {"generated_at": iso(NOW - 60), "status": "ok"}
+    assert hm.report_state(rep, NOW)["state"] == "ok"
+    assert hm.report_state({"generated_at": iso(NOW - 4000), "status": "ok"}, NOW)["state"] == "stale"
+    assert hm.report_state({}, NOW)["state"] == "unreadable"
+
+
+def test_fetch_via_gate_parses_report_before_container_list():
+    out = json.dumps({"generated_at": iso(NOW - 30), "status": "warn", "alerts": []}, indent=1)
+    run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=out + "\ntravelnet Up 1h (healthy)\n")
+    r = hm.fetch_via_gate(NOW, run)
+    assert r["source"] == "gate" and r["host_report"]["state"] == "warn"
+    args = None
+    def run2(cmd, **k):
+        nonlocal args
+        args = cmd
+        return SimpleNamespace(returncode=0, stdout=out)
+    hm.fetch_via_gate(NOW, run2)
+    assert args[-1] == "status" and "BatchMode=yes" in args
+
+
+def test_fetch_via_gate_failures_return_none():
+    assert hm.fetch_via_gate(NOW, lambda *a, **k: SimpleNamespace(returncode=255, stdout="")) is None
+    assert hm.fetch_via_gate(NOW, lambda *a, **k: SimpleNamespace(returncode=0, stdout="refused")) is None
+    assert hm.fetch_via_gate(NOW, MagicMock(side_effect=OSError)) is None
+
+
+def test_fetch_via_api_ok_and_failures():
+    resp = MagicMock(); resp.json.return_value = {"ready": True}
+    assert hm.fetch_via_api(lambda *a, **k: resp) == {"ready": True}
+    assert hm.fetch_via_api(MagicMock(side_effect=OSError)) is None
+    resp.json.return_value = ["x"]
+    assert hm.fetch_via_api(lambda *a, **k: resp) is None
+
+
+# ---------------- Observer ----------------
+
+def make_observer(api=None, gate=None, throttled=0, disk=(10**10, 10**11), confirm=2):
+    sent = []
+    obs = Observer(lambda t, b: sent.append((t, b)),
+                   fetch_api=lambda: api() if callable(api) else api,
+                   fetch_gate=lambda now: gate, read_throttled=lambda: throttled, read_disk=lambda: disk,
+                   email_fail_fn=lambda b: None, email_clear_fn=lambda: None,
+                   poll_cycles=1, confirm_polls=confirm, self_cycles=1)
+    return obs, sent
+
+
+def tick(obs, i, at, healthy=True, maintenance=False, api_ok=True):
+    CLOCK["now"] = at
+    obs.cycle(i, at, True, api_ok, healthy, maintenance)
+
+
+def run(obs, n, start=0, healthy=True, maintenance=False, api_ok=True):
+    for i in range(start, start + n):
+        tick(obs, i, NOW + i * 60, healthy, maintenance, api_ok)
+
+
+def test_bad_poll_needs_confirmation_then_alerts_then_resolves():
+    bad = readiness(db_write={"ok": False, "error": "locked"})
+    state = {"r": bad}
+    obs, sent = make_observer(api=lambda: state["r"])
+    run(obs, 1)
+    assert sent == []                       # one bad poll is not enough (deploy blip)
+    run(obs, 1, start=1)
+    assert len(sent) == 1 and "Database" in sent[0][1]
+    state["r"] = readiness()
+    run(obs, 1, start=2)
+    assert "Resolved: Database" in sent[-1][1]
+
+
+def test_transient_blip_never_alerts():
+    seq = iter([readiness(db_write={"ok": False}), readiness(), readiness(db_write={"ok": False}), readiness()])
+    obs, sent = make_observer(api=lambda: next(seq))
+    run(obs, 4)
+    assert sent == []
+
+
+def test_api_down_falls_back_to_gate_and_unknown_host_raises_nothing():
+    gate = {"ready": None, "host_report": {"state": "critical", "report": {"alerts": [{"title": "SMART", "critical": True}]}}}
+    obs, sent = make_observer(api=None, gate=gate)
+    run(obs, 2, api_ok=False)
+    assert any("SMART" in b for _, b in sent) and obs.host["source"] == "gate"
+    obs2, sent2 = make_observer(api=None, gate=None)
+    run(obs2, 3, api_ok=False)
+    assert sent2 == [] and obs2.host["known"] is False
+
+
+def test_maintenance_pauses_everything():
+    obs, sent = make_observer(api=readiness(db_write={"ok": False}), throttled=0x5)
+    run(obs, 5, maintenance=True)
+    assert sent == []
+    run(obs, 2, start=5)
+    assert sent                              # resumes afterwards
+
+
+def test_flapping_alert_raised():
+    obs, sent = make_observer(api=readiness())
+    for i, ok in enumerate([True, False, True, False, True, False]):
+        tick(obs, i, NOW + i * 60, healthy=ok, api_ok=ok)
+    assert any("flapping" in b.lower() for _, b in sent)
+
+
+def test_self_health_alert_immediate_and_gets_daily_reminder():
+    obs, sent = make_observer(api=lambda: readiness(), throttled=0x5)
+    run(obs, 1)
+    assert len(sent) == 1 and "power" in sent[0][1].lower()
+    tick(obs, 10, NOW + 3600)
+    assert len(sent) == 1                    # not reminded after an hour
+    tick(obs, 11, NOW + 90000)
+    assert len(sent) == 2
+
+
+def test_observer_state_roundtrip_through_recovery_state():
+    obs, sent = make_observer(api=lambda: readiness(db_write={"ok": False}))
+    run(obs, 2)
+    saved = json.loads(json.dumps({"saved_at": NOW, "observer": obs.state()}))
+    restored = recovery_state.restore(saved, NOW + 99999, 900)   # very stale: observer still kept
+    obs2, sent2 = make_observer(api=lambda: readiness(db_write={"ok": False}))
+    obs2.load(restored["observer"], NOW + 99999)
+    for i in range(3):
+        tick(obs2, 1000 + i, NOW + 99999 + i * 60)
+    # Already announced: after a "reboot" only a due reminder may go out, never a new alert or a resolution.
+    assert all(b.startswith("Still open") for _, b in sent2) and len(sent2) == 1
+    assert recovery_state.restore({}, NOW, 900)["observer"] == {}
+
+
+# ---------------- maintenance persistence ----------------
+
+def test_maintenance_survives_restart_and_clamps(tmp_path, monkeypatch):
+    import server
+    path = str(tmp_path / "m.json")
+    monkeypatch.setattr(server, "MAINTENANCE_PATH", path)
+    monkeypatch.setattr(server, "_push_maintenance_to_pico", lambda a: None)
+    server.set_maintenance_mode(forced=True)
+    assert json.load(open(path))["forced"] is True
+    until = server._maintenance_until
+    server._maintenance_until, server._maintenance_forced = 0.0, False       # simulate restart
+    server.load_maintenance(now=until - 100)
+    assert server.is_maintenance_forced() or server._maintenance_forced
+    server.clear_maintenance_mode()
+    assert json.load(open(path))["until"] == 0.0
+    server.load_maintenance()
+    assert not server.is_maintenance_mode()
+    # a wildly future end time (clock was wrong) is clamped to the normal window
+    recovery_state.save_state(path, {"until": 9e12, "forced": False})
+    server.load_maintenance(now=1000.0)
+    assert server._maintenance_until == 1000.0 + server.MAINTENANCE_MAX_SECONDS
+    server._maintenance_until, server._maintenance_forced = 0.0, False
+
+
+def test_maintenance_expired_or_garbage_is_ignored(tmp_path, monkeypatch):
+    import server
+    path = tmp_path / "m.json"
+    monkeypatch.setattr(server, "MAINTENANCE_PATH", str(path))
+    server._maintenance_until = 0.0
+    path.write_text("garbage{")
+    server.load_maintenance(now=1000.0)
+    assert server._maintenance_until == 0.0
+    recovery_state.save_state(str(path), {"until": 500.0, "forced": True})
+    server.load_maintenance(now=1000.0)
+    assert server._maintenance_until == 0.0

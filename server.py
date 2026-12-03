@@ -13,7 +13,8 @@ import time
 from log_mirror import MIRROR_LOG_DIR, MIRROR_CONTAINERS
 from logtools import tail_bytes, tail_lines
 import actions as _actions
-from config import WATCHDOG_ADMIN_TOKEN
+import recovery_state
+from config import MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,27 @@ _last_action: dict = {
 }
 
 
+def _save_maintenance() -> None:
+    """Persist maintenance mode so a Watchdog restart or reboot does not silently end it."""
+    try:
+        recovery_state.save_state(MAINTENANCE_PATH, {"until": _maintenance_until, "forced": _maintenance_forced})
+    except Exception as e:
+        logger.warning("Could not persist maintenance mode: %s", e)
+
+
+def load_maintenance(now: float | None = None) -> None:
+    """Restore maintenance mode saved by a previous run. An end time further away than the maximum window means
+    the clock was wrong when it was saved (no RTC), so it is clamped."""
+    global _maintenance_until, _maintenance_forced
+    now = time.time() if now is None else now
+    saved = recovery_state.load_state(MAINTENANCE_PATH)
+    until, forced = saved.get("until"), saved.get("forced")
+    if isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:
+        with _lock:
+            _maintenance_until = min(float(until), now + MAINTENANCE_MAX_SECONDS)
+            _maintenance_forced = bool(forced) if isinstance(forced, bool) else False
+
+
 def is_maintenance_mode() -> bool:
     with _lock:
         return time.time() < _maintenance_until
@@ -105,6 +127,7 @@ def set_maintenance_mode(forced: bool = False):
     with _lock:
         _maintenance_until = time.time() + MAINTENANCE_MAX_SECONDS
         _maintenance_forced = forced
+    _save_maintenance()
     _push_maintenance_to_pico(True)
 
 def is_maintenance_forced() -> bool:
@@ -116,6 +139,7 @@ def clear_maintenance_mode():
     with _lock:
         _maintenance_until = 0.0
         _maintenance_forced = False
+    _save_maintenance()
     _push_maintenance_to_pico(False)
 
 def update_watchdog_state(**kwargs):
@@ -733,6 +757,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def start_server():
+    load_maintenance()
     if not WATCHDOG_ADMIN_TOKEN:
         logger.warning("WATCHDOG_ADMIN_TOKEN is not set: the control and log routes on port %d will refuse every request", PORT)
     server = BoundedThreadingHTTPServer(("0.0.0.0", PORT), Handler)
