@@ -386,3 +386,68 @@ def test_maintenance_expired_or_garbage_is_ignored(tmp_path, monkeypatch):
     recovery_state.save_state(str(path), {"until": 500.0, "forced": True})
     server.load_maintenance(now=1000.0)
     assert server._maintenance_until == 0.0
+
+
+# ---------------- clock jumps after a boot (2026-12-05) ----------------
+# The Watchdog Pi has no RTC. After each (power) reboot its clock started at 10 June and NTP stepped it forward by
+# 15,411,987 s about 30 s later. That produced "Watchdog Pi clock differs ... by 15411991 s", "Still open (4281 h)"
+# for every open issue, and "Resolved ... (was open 4281 h)".
+
+STEP = 15_411_987.0
+BOOT = NOW - STEP                     # what the Pi's clock says right after a boot
+
+
+def test_a_clock_jump_shifts_open_issues_instead_of_sending_reminders():
+    m, sent, _, _ = make_manager(remind=4 * 3600)
+    issue = Issue("self_power", "warn", "Watchdog Pi power", "under-voltage right now")
+    m.update([issue], BOOT, mono=100.0)
+    assert len(sent) == 1
+    m.update([issue], BOOT + STEP + 30, mono=130.0)          # NTP stepped the clock forward
+    assert len(sent) == 1                                     # no "Still open (4281 h)"
+    assert m.open["self_power"]["first"] == pytest.approx(BOOT + STEP)
+    m.update([], BOOT + STEP + 90, mono=190.0)
+    assert sent[-1][1] == "Resolved: Watchdog Pi power (was open 1 min)"
+
+
+def test_a_backward_jump_is_rebased_too_and_small_drift_is_ignored():
+    m, sent, _, _ = make_manager(remind=1000)
+    issue = Issue("k", "warn", "T", "x")
+    m.update([issue], NOW, mono=0.0)
+    m.update([issue], NOW + 50, mono=60.0)                    # 10 s of drift: not a jump
+    assert m.open["k"]["first"] == NOW
+    m.update([issue], NOW - 10_000, mono=120.0)               # clock went back
+    assert m.open["k"]["first"] == pytest.approx(NOW - 10_110)   # moved by the 10,110 s jump; 10 s drift kept
+    assert len(sent) == 1
+
+
+def test_without_a_monotonic_reading_nothing_is_shifted():
+    m, sent, _, _ = make_manager(remind=100)
+    issue = Issue("k", "warn", "T", "x")
+    m.update([issue], NOW)
+    m.update([issue], NOW + 150)                              # tests with one fake clock: a plain reminder
+    assert len(sent) == 2 and "Still open" in sent[1][1]
+
+
+def test_one_poll_with_a_wrong_clock_does_not_alert_but_a_lasting_one_does():
+    obs, sent = make_observer(api=lambda: readiness(generated_at=iso(NOW)))
+    obs.cycle(0, BOOT, True, True, True, False, mono=10.0)    # just booted: clock months behind
+    obs.cycle(1, NOW + 60, True, True, True, False, mono=70.0)  # NTP fixed it before the next poll
+    assert sent == []
+    obs2, sent2 = make_observer(api=lambda: readiness(generated_at=iso(NOW)))
+    obs2.cycle(0, BOOT, True, True, True, False, mono=10.0)
+    obs2.cycle(1, BOOT + 60, True, True, True, False, mono=70.0)  # still wrong a poll later: a real problem
+    assert len(sent2) == 1 and "Watchdog Pi clock" in sent2[0][1]
+
+
+def test_the_reboot_of_2026_12_05_replayed_sends_nothing_new():
+    """Power was already announced before the reboot; the Pi reboots, boots in June, then NTP steps the clock."""
+    before = AlertManager(lambda t, b: None)
+    power = selfcheck.evaluate_self(0x50005, (10**10, 10**11))
+    before.update(power, NOW - 3600)
+    saved = before.state()
+    obs, sent = make_observer(api=lambda: readiness(generated_at=iso(NOW)), throttled=0x50005)
+    obs.load(saved, BOOT)                                     # restored with the boot clock
+    obs.cycle(0, BOOT + 5, True, True, True, False, mono=5.0)
+    obs.cycle(1, NOW + 30, True, True, True, False, mono=35.0)   # NTP step
+    obs.cycle(2, NOW + 90, True, True, True, False, mono=95.0)
+    assert sent == []                                         # no clock alert, no "Still open (4281 h)", no "Resolved"

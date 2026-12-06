@@ -7,6 +7,11 @@ currently-confirmed issues each cycle and decides what to send:
   * a key still open     -> a reminder push every `remind_s`
   * a key that went away -> one "resolved" push
 Email channel = a Healthchecks.io check: `/fail` while any critical issue is open, a plain ping once none are.
+
+Clock jumps: the Watchdog Pi has no RTC and boots with a clock months behind until NTP steps it (seen 2026-12-05:
++15,411,987 s about 30 s after boot). When the wall clock moves differently from the monotonic clock between two
+updates, every open issue's times are shifted by the jump, so no false "Still open" reminders or "was open 4281 h"
+durations are sent.
 All I/O is injected, so this is unit-tested without a network.
 """
 import logging
@@ -14,6 +19,8 @@ from dataclasses import dataclass
 from typing import Callable
 
 log = logging.getLogger(__name__)
+
+CLOCK_STEP_SECONDS = 120    # wall time moving this much more (or less) than monotonic time counts as a clock jump
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,8 @@ class AlertManager:
         self._default_remind_s = default_remind_s
         self.open: dict[str, dict] = {}
         self.email_down = False
+        self._last_wall: float | None = None
+        self._last_mono: float | None = None
 
     # -- persistence -------------------------------------------------------------------------------------------
     def state(self) -> dict:
@@ -62,7 +71,23 @@ class AlertManager:
         self.email_down = bool(saved.get("email_down", False))
 
     # -- main entry --------------------------------------------------------------------------------------------
-    def update(self, active: list[Issue], now: float) -> None:
+    def _rebase_after_clock_jump(self, now: float, mono: float | None) -> None:
+        """Shift open issues' times by a wall-clock jump (wall time vs monotonic time since the last update)."""
+        if mono is None:
+            return
+        if self._last_wall is not None and self._last_mono is not None:
+            step = (now - self._last_wall) - (mono - self._last_mono)
+            if abs(step) >= CLOCK_STEP_SECONDS:
+                for st in self.open.values():
+                    st["first"] += step
+                    st["last"] += step
+                log.info("Clock jumped by %.0f s; shifted the times of %d open issue(s)", step, len(self.open))
+        self._last_wall, self._last_mono = now, mono
+
+    def update(self, active: list[Issue], now: float, mono: float | None = None) -> None:
+        """`mono` is a monotonic clock reading for this update; with it, a wall-clock jump is detected and open
+        issues are re-based (see the module notes). Without it (tests with one fake clock) nothing is shifted."""
+        self._rebase_after_clock_jump(now, mono)
         keys = {i.key for i in active}
         for issue in active:
             st = self.open.get(issue.key)
