@@ -84,7 +84,7 @@ class Observer:
 
     # -- one loop iteration --------------------------------------------------------------------------------------
     def cycle(self, cycle_count: int, now: float, lan_ok: bool, api_ok: bool, travelnet_healthy: bool,
-              maintenance: bool) -> None:
+              maintenance: bool, mono: float | None = None) -> None:
         if maintenance:
             return
         self._flap.observe(travelnet_healthy, now)
@@ -98,7 +98,7 @@ class Observer:
             active.append(Issue("flapping", "warn", "TravelNet flapping",
                                 f"{self._flap.transitions} healthy/unhealthy flips in the last "
                                 f"{FLAP_WINDOW_SECONDS // 60} min; it keeps recovering and failing"))
-        self.alerts.update(active, now)
+        self.alerts.update(active, now, mono)
 
     def _poll_host(self, now: float, api_ok: bool) -> None:
         r, source = (self._fetch_api(), "api") if api_ok else (None, "api")
@@ -109,10 +109,12 @@ class Observer:
             return                     # cannot see the host: the recovery ladder owns that situation
         found = {i.key: i for i in host_monitor.evaluate(r)}
         found_self = host_monitor.clock_skew_seconds(r, now) if source == "api" else None
-        clock_issues = selfcheck.clock_skew_issue(found_self)
+        # The clock check goes through the same confirmation as the host checks: after a boot the clock is months
+        # behind for about 30 s until NTP steps it, which one poll can see but two consecutive polls cannot.
+        found.update({i.key: i for i in selfcheck.clock_skew_issue(found_self)})
         for key in list(self._streak):
             if key not in found:
                 del self._streak[key]
         for key in found:
             self._streak[key] = self._streak.get(key, 0) + 1
-        self._host_issues = [i for k, i in found.items() if self._streak[k] >= self._confirm] + clock_issues
+        self._host_issues = [i for k, i in found.items() if self._streak[k] >= self._confirm]

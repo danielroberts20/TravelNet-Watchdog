@@ -517,7 +517,9 @@ def run():
 
         # --- Host observer: readiness, flapping, self-health, reminders (alert-only; must never break the loop) ---
         try:
-            observer.cycle(cycle_count, now, lan_ok, api_ok, travelnet_healthy, is_maintenance_mode())
+            # A monotonic reading lets the alerts notice a clock jump (NTP stepping the RTC-less Pi after a boot).
+            mono = time.monotonic() if hasattr(time, "monotonic") else None
+            observer.cycle(cycle_count, now, lan_ok, api_ok, travelnet_healthy, is_maintenance_mode(), mono)
         except Exception as e:
             log.warning(f"Host observer error: {type(e).__name__}: {e}")
 
