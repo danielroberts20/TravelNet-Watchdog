@@ -60,6 +60,10 @@ RECOVERY_COOLDOWN_SECONDS = int(os.getenv("RECOVERY_COOLDOWN_SECONDS", "300"))  
 RECOVERY_THRESHOLD = int(os.getenv("RECOVERY_THRESHOLD", "2"))   # consecutive healthy cycles before recovery notification
 PREFECT_ALERT_THRESHOLD = 3   # consecutive failures before alert
 
+# --- Incident history (incidents.py): closed outages as JSON lines, the open one saved as it changes ---
+INCIDENT_LOG_PATH = os.getenv("WATCHDOG_INCIDENT_LOG", "/home/dan/watchdog/incidents.jsonl")
+INCIDENT_OPEN_PATH = os.getenv("WATCHDOG_INCIDENT_OPEN", "/home/dan/watchdog/incident_open.json")
+
 # --- Escalation state and the power-cycle cap ---
 STATE_PATH = os.getenv("WATCHDOG_STATE_PATH", "/home/dan/watchdog/state.json")
 STATE_MAX_AGE_SECONDS = int(os.getenv("STATE_MAX_AGE_SECONDS", "900"))   # older saved counters are dropped
@@ -91,6 +95,26 @@ REMINDER_SECONDS = int(os.getenv("REMINDER_SECONDS", str(4 * 3600)))
 SELFCHECK_CYCLES = int(os.getenv("SELFCHECK_CYCLES", "5"))
 FLAP_WINDOW_SECONDS = int(os.getenv("FLAP_WINDOW_SECONDS", "1800"))
 FLAP_MIN_TRANSITIONS = int(os.getenv("FLAP_MIN_TRANSITIONS", "4"))  # healthy<->unhealthy flips in the window
+# Data-gap watch (datawatch.py): how often to read /metadata/status, and how many hours of silence per stream is
+# worth a warning. Override with DATA_STALE_HOURS="location_overland=8,health=36" (only the named streams change).
+DATA_POLL_CYCLES = int(os.getenv("DATA_POLL_CYCLES", "10"))        # about every 10 minutes
+_DATA_LIMITS_DEFAULT = {"location_overland": 8, "location_shortcuts": 36, "health": 36, "workouts": 14 * 24,
+                        "transactions": 21 * 24, "fx_rates": 5 * 24}
+
+
+def _parse_limits(raw: str) -> dict:
+    limits = dict(_DATA_LIMITS_DEFAULT)
+    for part in raw.split(","):
+        key, _, value = part.partition("=")
+        try:
+            if key.strip() in limits and float(value) > 0:
+                limits[key.strip()] = float(value)
+        except ValueError:
+            pass
+    return limits
+
+
+DATA_STALE_HOURS = _parse_limits(os.getenv("DATA_STALE_HOURS", ""))
 MAINTENANCE_PATH = os.getenv("WATCHDOG_MAINTENANCE_PATH", "/home/dan/watchdog/maintenance.json")
 HOST_REPORT_STALE_SECONDS = 45 * 60
 

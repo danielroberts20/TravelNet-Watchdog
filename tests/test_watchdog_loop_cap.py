@@ -50,6 +50,9 @@ def run_cycles(wd, state_path, cycles, start=1_800_000_000.0, healthy_after=None
 
     patches = {
         "time": fake_time, "STATE_PATH": str(state_path),
+        # the loop must never write the real incident history
+        "INCIDENT_LOG_PATH": str(state_path) + ".incidents", "INCIDENT_OPEN_PATH": str(state_path) + ".incident",
+        "last_manual_action": lambda: {},
         "start_server": lambda: None, "check_internet": lambda: (True, "ok"),
         "check_lan_ping": lambda: (True, "ok"), "check_tailscale_ping": lambda: (True, "ok"),
         "check_api": api, "check_shelly": lambda: (True, "ok"), "check_cloudflare": lambda: (True, "ok"),
