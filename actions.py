@@ -163,6 +163,11 @@ def gate_reboot() -> tuple[bool, str]:
     return _gate("reboot-graceful", 90)
 
 
+def gate_restart_container(name: str) -> tuple[bool, str]:
+    """`docker restart <name>` through the gate (the gate allow-lists the names and takes its lock)."""
+    return _gate(f"restart-container {name}", 150)
+
+
 def gate_restart_api() -> tuple[bool, str]:
     """Restart the API container; if that fails (for example the container is gone), bring the whole stack up."""
     ok, detail = _gate("restart-container travelnet", 150)

@@ -128,6 +128,15 @@ XCHECK_DISK_CRIT_PCT = float(os.getenv("XCHECK_DISK_CRIT_PCT", "90"))
 XCHECK_BACKUP_MAX_HOURS = float(os.getenv("XCHECK_BACKUP_MAX_HOURS", "36"))
 XCHECK_MARGIN_SECONDS = int(os.getenv("XCHECK_MARGIN_SECONDS", "120"))
 XCHECK_CONFIRM_PROBES = int(os.getenv("XCHECK_CONFIRM_PROBES", "2"))
+# Per-container recovery (container_recovery.py). Its OWN switch: "shadow" (default) only logs and pushes what it would
+# do, even when ACTION_MODE is "live". It acts only when BOTH are "live".
+CONTAINER_RECOVERY = "live" if os.getenv("CONTAINER_RECOVERY", "shadow").strip().lower() == "live" else "shadow"
+CONTAINER_RECOVERY_NAMES = [c.strip() for c in os.getenv(
+    "CONTAINER_RECOVERY_NAMES", "server-prefect-worker-1,trevor,constellation").split(",") if c.strip()]
+CONTAINER_GRACE_SECONDS = int(os.getenv("CONTAINER_GRACE_SECONDS", "900"))
+CONTAINER_COOLDOWN_SECONDS = int(os.getenv("CONTAINER_COOLDOWN_SECONDS", "1200"))
+CONTAINER_RESTART_BUDGET = int(os.getenv("CONTAINER_RESTART_BUDGET", "2"))
+CONTAINER_BUDGET_WINDOW_SECONDS = int(os.getenv("CONTAINER_BUDGET_WINDOW_SECONDS", str(6 * 3600)))
 
 # --- Recovery mode ---
 # "shadow" (default): the legacy ladder and the old SSH key drive recovery; the new ladder only logs/pushes what it
