@@ -598,6 +598,7 @@ def run():
             certs=cert_results,
             host=observer.host,
             data=observer.data,
+            xcheck=getattr(observer, "xcheck", None),
             incidents=incident_log.status(),
             action_mode=ACTION_MODE,
         )

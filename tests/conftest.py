@@ -86,3 +86,4 @@ def _isolation(monkeypatch):
     # the observer's default data poll and DNS check are replaced for all tests
     monkeypatch.setattr(observer, "_DEFAULT_FETCH_DATA", lambda: None)
     monkeypatch.setattr(observer, "_DEFAULT_CHECK_DNS", lambda host: (True, "stub"))
+    monkeypatch.setattr(observer, "_DEFAULT_FETCH_PROBE", lambda: None)

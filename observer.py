@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import requests
 
+import crosscheck
 import datawatch
 import host_monitor
 import netwatch
@@ -20,7 +21,8 @@ from alerting import AlertManager, Issue
 from config import TRAVELNET_API_URL
 from config import (
     ALERT_EMAIL_HC_URL, DATA_POLL_CYCLES, DATA_STALE_HOURS, FLAP_MIN_TRANSITIONS, FLAP_WINDOW_SECONDS, HOST_CONFIRM_POLLS, HOST_POLL_CYCLES,
-    REMINDER_SECONDS, SELFCHECK_CYCLES,
+    REMINDER_SECONDS, SELFCHECK_CYCLES, XCHECK_BACKUP_MAX_HOURS, XCHECK_CONFIRM_PROBES, XCHECK_CONTAINERS, XCHECK_DISK_CRIT_PCT,
+    XCHECK_MARGIN_SECONDS, XCHECK_MOUNTS, XCHECK_POLL_CYCLES,
 )
 from flap import FlapDetector
 
@@ -29,6 +31,8 @@ log = logging.getLogger(__name__)
 DATA_PREFIX = "data_gap_"
 _DEFAULT_FETCH_DATA = datawatch.fetch_status      # module-level so tests can replace both defaults in one place
 _DEFAULT_CHECK_DNS = netwatch.check_dns
+_DEFAULT_FETCH_PROBE = crosscheck.fetch_probe
+XCHECK_PREFIX = crosscheck.XCHECK_PREFIX
 NET_PREFIX = netwatch.NET_PREFIX
 NET_DNS_CYCLES = 3        # resolve the public API hostname every N cycles
 
@@ -56,7 +60,8 @@ class Observer:
                  read_throttled=None, read_disk=None, email_fail_fn=email_fail, email_clear_fn=email_clear,
                  poll_cycles: int = HOST_POLL_CYCLES, confirm_polls: int = HOST_CONFIRM_POLLS,
                  self_cycles: int = SELFCHECK_CYCLES, fetch_data=None, data_cycles: int = DATA_POLL_CYCLES,
-                 data_limits: dict | None = None, check_dns=None, dns_host: str | None = None):
+                 data_limits: dict | None = None, check_dns=None, dns_host: str | None = None,
+                 fetch_probe=None, xcheck_cycles: int = XCHECK_POLL_CYCLES, xcheck: "crosscheck.CrossCheck | None" = None):
         self.alerts = AlertManager(notify, email_fail_fn, email_clear_fn, REMINDER_SECONDS)
         self._fetch_api = fetch_api or host_monitor.fetch_via_api
         self._fetch_gate = fetch_gate or host_monitor.fetch_via_gate
@@ -74,6 +79,12 @@ class Observer:
         self._dns_ok: bool | None = None
         self._data_issues: list[Issue] = []
         self.data: dict = {"known": False}
+        self._fetch_probe = fetch_probe or _DEFAULT_FETCH_PROBE
+        self._xcheck_cycles = xcheck_cycles
+        self._xcheck = xcheck or crosscheck.CrossCheck(XCHECK_CONTAINERS, XCHECK_MOUNTS, XCHECK_DISK_CRIT_PCT,
+                                                       XCHECK_BACKUP_MAX_HOURS, XCHECK_MARGIN_SECONDS, XCHECK_CONFIRM_PROBES)
+        self._x_issues: list[Issue] = []
+        self.xcheck: dict = {"available": None}
         self._flap = FlapDetector(FLAP_WINDOW_SECONDS, FLAP_MIN_TRANSITIONS)
         self._streak: dict[str, int] = {}
         self._host_issues: list[Issue] = []
@@ -94,10 +105,12 @@ class Observer:
                   for k, st in self.alerts.open.items()]
         self._data_issues = [i for i in seeded if i.key.startswith(DATA_PREFIX)]
         self._net_issues = [i for i in seeded if i.key.startswith(NET_PREFIX)]
-        self._host_issues = [i for i in seeded if not i.key.startswith((DATA_PREFIX, NET_PREFIX))]
+        self._x_issues = [i for i in seeded if i.key.startswith(XCHECK_PREFIX)]
+        self._host_issues = [i for i in seeded if not i.key.startswith((DATA_PREFIX, NET_PREFIX, XCHECK_PREFIX))]
         self._net.prime(i.key for i in self._net_issues)
+        self._xcheck.prime(i.key for i in self._x_issues)
         for key in self.alerts.open:
-            if key.startswith(NET_PREFIX):
+            if key.startswith((NET_PREFIX, XCHECK_PREFIX)):
                 continue
             (self._data_streak if key.startswith(DATA_PREFIX) else self._streak)[key] = self._confirm
 
@@ -121,13 +134,15 @@ class Observer:
             self._poll_host(now, api_ok)
         if lan_ok and api_ok and cycle_count % self._data_cycles == 0:
             self._poll_data()
+        if lan_ok and cycle_count % self._xcheck_cycles == 0:
+            self._poll_xcheck()
         if cycle_count % NET_DNS_CYCLES == 0 and internet_ok:
             self._dns_ok = self._check_dns(self._dns_host)[0]
         self._net_issues = self._net.update(bool(internet_ok), lan_ok, tailscale_ok, self._dns_ok)
         if cycle_count % self._self_cycles == 0:
             self._self_issues = selfcheck.evaluate_self(self._read_throttled(), self._read_disk())
         active = list({i.key: i for i in list(self._host_issues) + list(self._self_issues)
-                       + list(self._data_issues) + list(self._net_issues)
+                       + list(self._data_issues) + list(self._net_issues) + list(self._x_issues)
                        + list(self._extra.values())}.values())
         if self._flap.is_flapping():
             active.append(Issue("flapping", "warn", "TravelNet flapping",
@@ -153,6 +168,14 @@ class Observer:
         for key in found:
             self._streak[key] = self._streak.get(key, 0) + 1
         self._host_issues = [i for k, i in found.items() if self._streak[k] >= self._confirm]
+
+    def _poll_xcheck(self) -> None:
+        """Cross-check of the host monitor. Never raises; an unanswered probe changes nothing."""
+        try:
+            self._x_issues = self._xcheck.update(self._fetch_probe(), self.host)
+            self.xcheck = dict(self._xcheck.last)
+        except Exception as e:
+            log.warning("Cross-check failed: %s", type(e).__name__)
 
     def _poll_data(self) -> None:
         """Data-gap watch. An unreadable answer changes nothing: it neither raises nor resolves a gap."""

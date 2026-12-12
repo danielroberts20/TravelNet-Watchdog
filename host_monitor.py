@@ -8,7 +8,7 @@ ladder's veto in a later change.
 """
 import json
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 
 import requests
 
@@ -103,4 +103,16 @@ def summary(r: dict | None, now: float, source: str) -> dict:
         "known": True, "polled_at": now, "source": source, "ready": r.get("ready"),
         "report_state": host.get("state"), "storage_trouble": bool(report.get("storage_trouble")),
         "overloaded": bool(report.get("overloaded")), "metrics": report.get("metrics") or {},
+        # for the cross-check (crosscheck.py): which alerts the monitor itself listed, and when it last ran
+        "report_generated": _epoch(report.get("generated_at")), "report_maintenance": bool(report.get("maintenance")),
+        "alert_keys": [a.get("key") for a in report.get("alerts", []) if isinstance(a, dict) and a.get("key")],
+        "crashed_checks": list(report.get("crashed_checks") or []),
     }
+
+
+def _epoch(value) -> float | None:
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()

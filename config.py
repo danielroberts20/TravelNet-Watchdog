@@ -117,6 +117,17 @@ def _parse_limits(raw: str) -> dict:
 DATA_STALE_HOURS = _parse_limits(os.getenv("DATA_STALE_HOURS", ""))
 MAINTENANCE_PATH = os.getenv("WATCHDOG_MAINTENANCE_PATH", "/home/dan/watchdog/maintenance.json")
 HOST_REPORT_STALE_SECONDS = 45 * 60
+# Cross-check of the host monitor (crosscheck.py): how often to ask the gate's read-only `probe` verb, and what the
+# probe is held to. These mirror the host monitor's own limits on purpose, so a disagreement means a missed alert.
+XCHECK_POLL_CYCLES = int(os.getenv("XCHECK_POLL_CYCLES", "5"))
+XCHECK_CONTAINERS = [c.strip() for c in os.getenv(
+    "XCHECK_CONTAINERS", "server-prefect-worker-1,travelnet-nginx,travelnet-dashboard,travelnet,prefect-server,"
+                         "trevor,constellation,travelnet-docker-proxy").split(",") if c.strip()]
+XCHECK_MOUNTS = [m.strip() for m in os.getenv("XCHECK_MOUNTS", "/mnt/ssd,/mnt/linux").split(",") if m.strip()]
+XCHECK_DISK_CRIT_PCT = float(os.getenv("XCHECK_DISK_CRIT_PCT", "90"))
+XCHECK_BACKUP_MAX_HOURS = float(os.getenv("XCHECK_BACKUP_MAX_HOURS", "36"))
+XCHECK_MARGIN_SECONDS = int(os.getenv("XCHECK_MARGIN_SECONDS", "120"))
+XCHECK_CONFIRM_PROBES = int(os.getenv("XCHECK_CONFIRM_PROBES", "2"))
 
 # --- Recovery mode ---
 # "shadow" (default): the legacy ladder and the old SSH key drive recovery; the new ladder only logs/pushes what it
