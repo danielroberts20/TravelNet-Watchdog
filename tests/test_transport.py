@@ -45,6 +45,9 @@ def test_transport_default_is_legacy(legacy):
 
 def test_config_value_parsing(monkeypatch):
     import importlib
+    import dotenv
+    # config re-reads `.env` on reload; the real one (live mode, gate) must never leak into a test
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
     for raw, want in [("gate", "gate"), (" GATE ", "gate"), ("legacy", "legacy"), ("anything", "legacy")]:
         monkeypatch.setenv("SSH_TRANSPORT", raw)
         assert importlib.reload(config).SSH_TRANSPORT == want

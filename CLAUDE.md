@@ -28,6 +28,7 @@ production database.
    start-up.
 8. **Tests:** `.venv/bin/python -m pytest -q tests/`, at low priority (`nice -n 19`). They make no network calls and run no
    actions. Never run heavy installs on the Pi.
+   `tests/conftest.py` pins live mode, the gate, URLs and tokens to safe test values and refuses real `ssh`/`sudo`/`docker` and non-local network calls (2026-12-12: before that, tests run in the live folder read its real `.env` and rebooted the production Pi). Do not weaken it, and when a test needs a real-looking setting, set it inside the test.
 9. **Docs:** this service's documentation is the Watchdog section of the private docs repo (overview, architecture,
    decisions, limitations, glossary, history, and `reference/` checks, actions, config, endpoints, failure modes, plus the
    operations guide and the triage page for any new push). That repo may not be on the machine you are using: if so, say so,

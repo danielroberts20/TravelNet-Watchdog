@@ -63,6 +63,8 @@ def run_cycles(wd, state_path, cycles, start=1_800_000_000.0, healthy_after=None
         "_push_to_pico": lambda *a, **k: None, "_push_maintenance_to_pico": lambda *a, **k: None,
         "is_maintenance_mode": lambda: False, "is_maintenance_forced": lambda: False,
         "clear_maintenance_mode": lambda: None, "shelly_power_cycle": power,
+        "gate_restart_api": lambda: (True, "stub"), "gate_restart_stack": lambda: (True, "stub"),
+        "gate_reboot": lambda: (True, "stub"), "ACTION_MODE": "shadow",
         "ssh_restart_docker": lambda: (True, "stub"),
         "ssh_reboot_travelnet": lambda: (True, "stub"),
     }
