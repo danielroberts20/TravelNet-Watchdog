@@ -8,19 +8,29 @@ Maintenance mode pauses evaluation (nothing new is raised, nothing is resolved o
 import logging
 import time
 from typing import Callable
+from urllib.parse import urlparse
 
 import requests
 
+import datawatch
 import host_monitor
+import netwatch
 import selfcheck
 from alerting import AlertManager, Issue
+from config import TRAVELNET_API_URL
 from config import (
-    ALERT_EMAIL_HC_URL, FLAP_MIN_TRANSITIONS, FLAP_WINDOW_SECONDS, HOST_CONFIRM_POLLS, HOST_POLL_CYCLES,
+    ALERT_EMAIL_HC_URL, DATA_POLL_CYCLES, DATA_STALE_HOURS, FLAP_MIN_TRANSITIONS, FLAP_WINDOW_SECONDS, HOST_CONFIRM_POLLS, HOST_POLL_CYCLES,
     REMINDER_SECONDS, SELFCHECK_CYCLES,
 )
 from flap import FlapDetector
 
 log = logging.getLogger(__name__)
+
+DATA_PREFIX = "data_gap_"
+_DEFAULT_FETCH_DATA = datawatch.fetch_status      # module-level so tests can replace both defaults in one place
+_DEFAULT_CHECK_DNS = netwatch.check_dns
+NET_PREFIX = netwatch.NET_PREFIX
+NET_DNS_CYCLES = 3        # resolve the public API hostname every N cycles
 
 
 def email_fail(body: str, url: str = ALERT_EMAIL_HC_URL) -> None:
@@ -45,13 +55,25 @@ class Observer:
     def __init__(self, notify: Callable[[str, str], None], fetch_api=None, fetch_gate=None,
                  read_throttled=None, read_disk=None, email_fail_fn=email_fail, email_clear_fn=email_clear,
                  poll_cycles: int = HOST_POLL_CYCLES, confirm_polls: int = HOST_CONFIRM_POLLS,
-                 self_cycles: int = SELFCHECK_CYCLES):
+                 self_cycles: int = SELFCHECK_CYCLES, fetch_data=None, data_cycles: int = DATA_POLL_CYCLES,
+                 data_limits: dict | None = None, check_dns=None, dns_host: str | None = None):
         self.alerts = AlertManager(notify, email_fail_fn, email_clear_fn, REMINDER_SECONDS)
         self._fetch_api = fetch_api or host_monitor.fetch_via_api
         self._fetch_gate = fetch_gate or host_monitor.fetch_via_gate
         self._read_throttled = read_throttled or selfcheck.read_throttled
         self._read_disk = read_disk or selfcheck.read_disk
         self._poll_cycles, self._confirm, self._self_cycles = poll_cycles, confirm_polls, self_cycles
+        self._fetch_data = fetch_data or _DEFAULT_FETCH_DATA
+        self._data_cycles = data_cycles
+        self._data_limits = data_limits or DATA_STALE_HOURS
+        self._data_streak: dict[str, int] = {}
+        self._net = netwatch.NetWatch()
+        self._net_issues: list[Issue] = []
+        self._check_dns = check_dns or _DEFAULT_CHECK_DNS
+        self._dns_host = dns_host if dns_host is not None else (urlparse(TRAVELNET_API_URL).hostname or "")
+        self._dns_ok: bool | None = None
+        self._data_issues: list[Issue] = []
+        self.data: dict = {"known": False}
         self._flap = FlapDetector(FLAP_WINDOW_SECONDS, FLAP_MIN_TRANSITIONS)
         self._streak: dict[str, int] = {}
         self._host_issues: list[Issue] = []
@@ -68,10 +90,16 @@ class Observer:
         cycles after a restart neither "resolve" them spuriously nor re-announce them; the first real poll
         replaces the seeded list with fresh results."""
         self.alerts.load(saved if isinstance(saved, dict) else {}, now)
-        self._host_issues = [Issue(k, st["severity"], st["title"], st["text"], announce_resolved=st["announce"])
-                             for k, st in self.alerts.open.items()]
+        seeded = [Issue(k, st["severity"], st["title"], st["text"], announce_resolved=st["announce"])
+                  for k, st in self.alerts.open.items()]
+        self._data_issues = [i for i in seeded if i.key.startswith(DATA_PREFIX)]
+        self._net_issues = [i for i in seeded if i.key.startswith(NET_PREFIX)]
+        self._host_issues = [i for i in seeded if not i.key.startswith((DATA_PREFIX, NET_PREFIX))]
+        self._net.prime(i.key for i in self._net_issues)
         for key in self.alerts.open:
-            self._streak[key] = self._confirm
+            if key.startswith(NET_PREFIX):
+                continue
+            (self._data_streak if key.startswith(DATA_PREFIX) else self._streak)[key] = self._confirm
 
     def set_extra(self, issue: Issue) -> None:
         self._extra[issue.key] = issue
@@ -84,15 +112,22 @@ class Observer:
 
     # -- one loop iteration --------------------------------------------------------------------------------------
     def cycle(self, cycle_count: int, now: float, lan_ok: bool, api_ok: bool, travelnet_healthy: bool,
-              maintenance: bool, mono: float | None = None) -> None:
+              maintenance: bool, mono: float | None = None, internet_ok: bool | None = None,
+              tailscale_ok: bool | None = None) -> None:
         if maintenance:
             return
         self._flap.observe(travelnet_healthy, now)
         if lan_ok and cycle_count % self._poll_cycles == 0:
             self._poll_host(now, api_ok)
+        if lan_ok and api_ok and cycle_count % self._data_cycles == 0:
+            self._poll_data()
+        if cycle_count % NET_DNS_CYCLES == 0 and internet_ok:
+            self._dns_ok = self._check_dns(self._dns_host)[0]
+        self._net_issues = self._net.update(bool(internet_ok), lan_ok, tailscale_ok, self._dns_ok)
         if cycle_count % self._self_cycles == 0:
             self._self_issues = selfcheck.evaluate_self(self._read_throttled(), self._read_disk())
         active = list({i.key: i for i in list(self._host_issues) + list(self._self_issues)
+                       + list(self._data_issues) + list(self._net_issues)
                        + list(self._extra.values())}.values())
         if self._flap.is_flapping():
             active.append(Issue("flapping", "warn", "TravelNet flapping",
@@ -118,3 +153,17 @@ class Observer:
         for key in found:
             self._streak[key] = self._streak.get(key, 0) + 1
         self._host_issues = [i for k, i in found.items() if self._streak[k] >= self._confirm]
+
+    def _poll_data(self) -> None:
+        """Data-gap watch. An unreadable answer changes nothing: it neither raises nor resolves a gap."""
+        status = self._fetch_data()
+        found = {i.key: i for i in datawatch.evaluate(status, self._data_limits)} if status else None
+        self.data = datawatch.summary(status, self._data_limits)
+        if found is None or not self.data["known"]:
+            return
+        for key in list(self._data_streak):
+            if key not in found:
+                del self._data_streak[key]
+        for key in found:
+            self._data_streak[key] = self._data_streak.get(key, 0) + 1
+        self._data_issues = [i for k, i in found.items() if self._data_streak[k] >= self._confirm]

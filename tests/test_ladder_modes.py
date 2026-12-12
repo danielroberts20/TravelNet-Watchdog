@@ -39,12 +39,13 @@ def drive(wd, state_path, cycles, mode, host=None, ssh_down=False, api_up_after=
         def __init__(self, notify):
             self.host = host() if callable(host) else (host or {"known": False})
             self.extra = {}
+            self.data = {"known": False}
         def load(self, *a): pass
         def state(self): return {}
         def set_extra(self, issue): self.extra[issue.key] = issue
         def clear_extra(self, key=None):
             self.extra.clear() if key is None else self.extra.pop(key, None)
-        def cycle(self, cycle_count, now, *a):
+        def cycle(self, cycle_count, now, *a, **kw):
             if callable(host):
                 self.host = {**host(), "polled_at": now}
             elif host:
@@ -52,6 +53,9 @@ def drive(wd, state_path, cycles, mode, host=None, ssh_down=False, api_up_after=
 
     patches = {
         "time": types.SimpleNamespace(time=lambda: clock["t"], sleep=sleep), "STATE_PATH": str(state_path),
+        # the loop must never write the real incident history
+        "INCIDENT_LOG_PATH": str(state_path) + ".incidents", "INCIDENT_OPEN_PATH": str(state_path) + ".incident",
+        "last_manual_action": lambda: {},
         "ACTION_MODE": mode, "Observer": FakeObserver,
         "start_server": lambda: None, "check_internet": lambda: (True, "ok"),
         "check_lan_ping": lambda: (True, "ok"), "check_tailscale_ping": lambda: (True, "ok"),
@@ -154,3 +158,16 @@ def test_recovery_push_follows_an_alerted_outage_exactly_once(wd, tmp_path, mode
 def test_a_blip_shorter_than_the_threshold_alerts_nobody(wd, tmp_path, mode):
     _, pushes = drive(wd, tmp_path / "s.json", 8, mode, host=host(), api_up_after=2)
     assert not [t for t, _ in pushes if t in ("⚠️ Watchdog", "✅ TravelNet")]
+
+
+def test_an_outage_leaves_one_incident_record_with_its_actions(wd, tmp_path):
+    import json
+    state = tmp_path / "s.json"
+    seen, _ = drive(wd, state, 30, "live", host=host(), api_up_after=12)
+    lines = [json.loads(ln) for ln in (tmp_path / "s.json.incidents").read_text().splitlines()]
+    assert len(lines) == 1
+    rec = lines[0]
+    assert rec["signals"] == ["api"] and rec["max_failures"] >= 5
+    assert [a["action"] for a in rec["actions"]][:2] == ["restart_api", "restart_stack"]
+    assert rec["duration_s"] is not None and rec["duration_s"] > 0
+    assert not (tmp_path / "s.json.incident").exists()              # the open-incident file is gone once it closes

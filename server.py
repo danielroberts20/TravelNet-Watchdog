@@ -143,6 +143,12 @@ def clear_maintenance_mode():
     _save_maintenance()
     _push_maintenance_to_pico(False)
 
+def last_manual_action() -> dict:
+    """A copy of the most recent manual action (name, started_at, ...), for the incident history."""
+    with _lock:
+        return dict(_last_action)
+
+
 def update_watchdog_state(**kwargs):
     with _lock:
         _state.update(kwargs)

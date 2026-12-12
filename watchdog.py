@@ -90,6 +90,7 @@ from config import (
     CHECK_INTERVAL_SECONDS,
     RECOVERY_COOLDOWN_SECONDS,
     RECOVERY_THRESHOLD,
+    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH,
     TRAVELNET_HEARTBEAT_URL,
     TRAVELNET_LAN_HOST,
     WATCHDOG_TOKEN,
@@ -116,6 +117,7 @@ import ladder
 import recovery_state
 from observer import Observer
 from alerting import Issue
+from incidents import IncidentLog
 from server import (
     start_server,
     is_maintenance_mode,
@@ -124,6 +126,7 @@ from server import (
     _push_maintenance_to_pico,
     is_maintenance_forced,
     update_watchdog_state,
+    last_manual_action,
 )
 from logging.handlers import RotatingFileHandler
 from log_mirror import mirror_travelnet_logs
@@ -264,6 +267,8 @@ def run():
     shadow_seen: set = set()
     observer = Observer(notify)
     observer.load(saved["observer"], time.time())
+    incident_log = IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, close_after=RECOVERY_THRESHOLD)
+    incident_log.load()
     last_saved: dict = {}
     cycle_count = 0
     if consecutive_failures or power_cycles:
@@ -296,6 +301,7 @@ def run():
     while True:
         now = time.time()
 
+        cycle_action = None                 # the automatic recovery action taken this cycle, for the incident history
         # --- Run all checks ---
         internet_ok, internet_detail = check_internet()
         lan_ok, lan_detail = check_lan_ping()
@@ -497,6 +503,7 @@ def run():
                 if decision.action == ladder.POWER_CYCLE:
                     _auto_power_cycle(decision.pico, decision.notify)
                     last_action = decision.action
+                    cycle_action = decision.action
                 elif decision.action in (ladder.REBOOT, ladder.RESTART, ladder.RESTART_API, ladder.RESTART_STACK):
                     _push_to_pico("reboot" if decision.action == ladder.REBOOT else "docker_start", decision.pico)
                     notify("🔄 Watchdog", decision.notify)
@@ -514,14 +521,27 @@ def run():
                         log.info(f"Docker restart: {ok} — {detail}")
                     last_recovery_at = now
                     last_action = decision.action
+                    cycle_action = decision.action
 
         # --- Host observer: readiness, flapping, self-health, reminders (alert-only; must never break the loop) ---
         try:
             # A monotonic reading lets the alerts notice a clock jump (NTP stepping the RTC-less Pi after a boot).
             mono = time.monotonic() if hasattr(time, "monotonic") else None
-            observer.cycle(cycle_count, now, lan_ok, api_ok, travelnet_healthy, is_maintenance_mode(), mono)
+            observer.cycle(cycle_count, now, lan_ok, api_ok, travelnet_healthy, is_maintenance_mode(), mono,
+                           internet_ok=internet_ok, tailscale_ok=tailscale_ok)
         except Exception as e:
             log.warning(f"Host observer error: {type(e).__name__}: {e}")
+
+        # --- Incident history (observe only; never breaks the loop) ---
+        try:
+            incident_log.observe(
+                now, travelnet_healthy, is_maintenance_mode(),
+                {"internet": internet_ok, "lan": lan_ok, "api": api_ok, "ssh": ssh_ok, "prefect": prefect_healthy,
+                 "tailscale": tailscale_ok, "cloudflare": cloudflare_ok, "shelly": shelly_ok},
+                action=cycle_action, failures=consecutive_failures, host=observer.host,
+                manual=last_manual_action(), mono=time.monotonic() if hasattr(time, "monotonic") else None)
+        except Exception as e:
+            log.warning(f"Incident history error: {type(e).__name__}: {e}")
 
         # --- Log mirror ---
         cycle_count += 1
@@ -577,6 +597,8 @@ def run():
             ssh_detail=ssh_detail,
             certs=cert_results,
             host=observer.host,
+            data=observer.data,
+            incidents=incident_log.status(),
             action_mode=ACTION_MODE,
         )
         time.sleep(CHECK_INTERVAL_SECONDS)
