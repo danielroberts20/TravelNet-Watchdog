@@ -786,11 +786,48 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
 
-def start_server():
+def parse_bind(raw: str | None) -> list[str]:
+    """`CONTROL_BIND_HOST` as a list of addresses: comma separated, blanks and repeats dropped, default every address."""
+    seen: list[str] = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if part and part not in seen:
+            seen.append(part)
+    return seen or ["0.0.0.0"]
+
+
+def _bind_one(host: str, port: int):
+    server = BoundedThreadingHTTPServer((host, port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def start_server(bind: str | None = None, port: int = PORT, bind_fn=None, retry_s: float = 30.0):
+    """Start the control server on every address in `bind` (default `CONTROL_BIND_HOST`). An address that cannot be bound
+    yet (for example the tailnet address a few seconds after boot) is retried in the background, so one missing address
+    never stops the others and never stops the Watchdog. Returns the servers bound so far."""
     load_maintenance()
     if not WATCHDOG_ADMIN_TOKEN:
-        logger.warning("WATCHDOG_ADMIN_TOKEN is not set: the control and log routes on port %d will refuse every request", PORT)
-    server = BoundedThreadingHTTPServer((CONTROL_BIND_HOST, PORT), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server
+        logger.warning("WATCHDOG_ADMIN_TOKEN is not set: the control and log routes on port %d will refuse every request", port)
+    bind_fn = bind_fn or _bind_one
+    servers, pending = [], []
+    for host in parse_bind(CONTROL_BIND_HOST if bind is None else bind):
+        try:
+            servers.append(bind_fn(host, port))
+        except OSError as e:
+            logger.warning("Control server: cannot listen on %s:%d yet (%s); will keep trying", host, port, e.strerror or type(e).__name__)
+            pending.append(host)
+
+    def retry():
+        while pending:
+            time.sleep(retry_s)
+            for host in list(pending):
+                try:
+                    servers.append(bind_fn(host, port))
+                    pending.remove(host)
+                    logger.info("Control server: now listening on %s:%d", host, port)
+                except OSError:
+                    pass
+    if pending:
+        threading.Thread(target=retry, daemon=True).start()
+    return servers
