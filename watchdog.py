@@ -243,17 +243,23 @@ def _propose(action, target, reason, now, push, push_actions, store=None, mode=N
     p = store.propose(action, target, reason, now)
     if p is None:
         return None
-    if mode != "live" or not base_url:
-        push("🕶️ Watchdog (shadow)", f"Would ask you to approve: {p.label()} ({reason}). No button sent.")
-        return p
-    url = f"{base_url}/approve/{p.id}?sig={store.sign(p)}"
-    push_actions("🙋 Watchdog needs you", f"{reason}. Approve to {p.label()}? Valid {int(store.ttl_s // 60)} min, works once.",
-                 [{"name": "Approve", "url": url, "urlBackgroundOptions": {"httpMethod": "POST"}, "keepNotification": False}])
-    log.info(f"Approval proposed: {p.label()} (id {p.id})")
+    _announce(p, store, push, push_actions, mode, base_url)
     return p
 
 
-def _approvals_step(now, push, store=None, mode=None, fns=None, container_names=None) -> str | None:
+def _announce(p, store, push, push_actions, mode, base_url) -> None:
+    """Tell the person about a proposal once: shadow describes it; live adds the one-time Approve button."""
+    p.announced = True
+    if mode != "live" or not base_url:
+        push("🕶️ Watchdog (shadow)", f"Would ask you to approve: {p.label()} ({p.reason}). No button sent.")
+        return
+    url = f"{base_url}/approve/{p.id}?sig={store.sign(p)}"
+    push_actions("🙋 Watchdog needs you", f"{p.reason}. Approve to {p.label()}? Valid {int(store.ttl_s // 60)} min, works once.",
+                 [{"name": "Approve", "url": url, "urlBackgroundOptions": {"httpMethod": "POST"}, "keepNotification": False}])
+    log.info(f"Approval proposed: {p.label()} (id {p.id})")
+
+
+def _approvals_step(now, push, store=None, mode=None, fns=None, container_names=None, push_actions=None, base_url=None) -> str | None:
     """Run what the person approved since the last cycle. Never raises. Returns the action label if something ran."""
     store = store or approvals.STORE
     mode = APPROVALS if mode is None else mode
@@ -262,6 +268,8 @@ def _approvals_step(now, push, store=None, mode=None, fns=None, container_names=
                   approvals.REBOOT_GRACEFUL: gate_reboot, approvals.SELFTEST: gate_ping}
     for p in store.expire(now):
         log.info(f"Approval expired unused: {p.label()} (id {p.id})")
+    for p in store.take_unannounced(now):               # a proposal made outside the loop (the test route)
+        _announce(p, store, push, push_actions or notify_with_actions, mode, APPROVAL_BASE_URL if base_url is None else base_url)
     ran = None
     for p in store.take_approved(now):
         if mode != "live":
