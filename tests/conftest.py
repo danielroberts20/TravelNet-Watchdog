@@ -11,6 +11,7 @@ test value, then refuses real `ssh`/`scp`/`sudo`/`systemctl`/`docker`/`curl`/`pi
 connection. A test that really needs one of those must replace it itself (as the injected-runner tests do), and if a
 mistake slips through it fails loudly instead of acting.
 """
+import ipaddress
 import os
 import socket
 import subprocess
@@ -53,7 +54,12 @@ def _is_local(address) -> bool:
     if isinstance(address, (str, bytes)):          # AF_UNIX
         return True
     host = address[0] if isinstance(address, tuple) and address else ""
-    return host in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "")
+    if host in ("localhost", "0.0.0.0", ""):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback              # all of 127.0.0.0/8 and ::1, nothing routable
+    except ValueError:
+        return False
 
 
 class _GuardedPopen(_REAL_POPEN):
