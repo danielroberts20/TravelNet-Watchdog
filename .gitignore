@@ -9,5 +9,6 @@ mirror_logs/
 watchdog.log.*
 state.json
 history.jsonl
+actions.jsonl
 .state-*
 pico/wifi_secrets.py
