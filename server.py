@@ -17,6 +17,7 @@ import recovery_state
 from notify import notify as _notify
 from config import CONTROL_BIND_HOST, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
 import approvals
+import coordinator
 
 logger = logging.getLogger(__name__)
 
@@ -189,10 +190,21 @@ def _run_action(name: str, fn):
         })
     logger.info("Manual action started: %s", name)
     _notify("🛠️ Watchdog", f"Manual action started: {name}")
+    entry = None
+    if name in _COORD_ACTION:
+        try:
+            entry = coordinator.COORD.begin("manual", _COORD_ACTION[name], "", time.time())
+        except Exception as e:
+            logger.warning("Coordinator error: %s", type(e).__name__)
     try:
         ok, detail = fn()
     except Exception as e:
         ok, detail = False, str(e)
+    if entry is not None:
+        try:
+            coordinator.COORD.end(entry, ok, time.time())
+        except Exception as e:
+            logger.warning("Coordinator error: %s", type(e).__name__)
     with _lock:
         _last_action.update({
             "finished_at": time.time(),
@@ -203,6 +215,10 @@ def _run_action(name: str, fn):
     logger.info("Manual action finished: %s ok=%s", name, ok)
     _notify("🛠️ Watchdog", f"Manual action {name} {'succeeded' if ok else 'FAILED'}: {str(detail)[:200]}")
 
+
+# The manual buttons that change the main Pi, as the coordinator names them (wake/shutdown of the GPU PC are not coordinated).
+_COORD_ACTION = {"restart-docker": coordinator.RESTART_STACK, "rebuild-docker": coordinator.RESTART_STACK,
+                 "reboot-travelnet": coordinator.REBOOT, "power-cycle": coordinator.POWER_CYCLE}
 
 _ACTION_MAP = {
     "restart-docker":  ("restart-docker",  _actions.ssh_restart_docker),
@@ -729,6 +745,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json_response(400, {"error": "Pass ?confirm=yes to execute"})
                 return
             name, fn = _ACTION_MAP[action_key]
+            import config as _cfg
+            if _cfg.COORDINATOR == "live" and name in _COORD_ACTION:
+                busy = coordinator.COORD.running(time.time())
+                if busy is not None:
+                    self._json_response(409, {"error": f"{busy.actor}'s {busy.action.replace('_', ' ')} is still running; try again in a minute"})
+                    return
             with _lock:
                 if _last_action["running"]:
                     self._json_response(409, {"error": "An action is already running"})

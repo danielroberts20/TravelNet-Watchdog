@@ -134,6 +134,10 @@ XCHECK_CONFIRM_PROBES = int(os.getenv("XCHECK_CONFIRM_PROBES", "2"))
 # /approve route refuses. "live": the push carries an Approve button whose link works once, for APPROVAL_TTL_SECONDS.
 # APPROVAL_BASE_URL is where the PHONE reaches this Watchdog (its tailnet address and port, for example
 # http://<watchdog tailnet name>:9001). Empty means no buttons are ever sent.
+# Recovery coordinator (coordinator.py): one ledger of every action on the main Pi and a few cross-actor rules (one at a time,
+# settling after an action, the ladder learns about the owner's and the phone's actions). "shadow" (default): a deferral is only
+# counted and logged, everything proceeds as before. "live": it is enforced.
+COORDINATOR = "live" if os.getenv("COORDINATOR", "shadow").strip().lower() == "live" else "shadow"
 APPROVALS = "live" if os.getenv("APPROVALS", "shadow").strip().lower() == "live" else "shadow"
 APPROVAL_TTL_SECONDS = int(os.getenv("APPROVAL_TTL_SECONDS", "1800"))
 APPROVAL_BASE_URL = os.getenv("APPROVAL_BASE_URL", "").strip().rstrip("/")
