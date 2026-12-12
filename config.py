@@ -63,6 +63,9 @@ PREFECT_ALERT_THRESHOLD = 3   # consecutive failures before alert
 # --- Incident history (incidents.py): closed outages as JSON lines, the open one saved as it changes ---
 INCIDENT_LOG_PATH = os.getenv("WATCHDOG_INCIDENT_LOG", "/home/dan/watchdog/incidents.jsonl")
 INCIDENT_OPEN_PATH = os.getenv("WATCHDOG_INCIDENT_OPEN", "/home/dan/watchdog/incident_open.json")
+# Optional: a Tailscale login allowed to use the protected routes without the token, when the request arrives through Tailscale
+# Serve on this Pi (the proxy puts the caller's login in a header). Empty (the default) = off: only the token works.
+ADMIN_TAILSCALE_LOGIN = os.getenv("ADMIN_TAILSCALE_LOGIN", "").strip()
 ACTION_LOG_PATH = os.getenv("WATCHDOG_ACTION_LOG", "/home/dan/watchdog/actions.jsonl")   # audit trail of admin-page actions
 HISTORY_PATH = os.getenv("WATCHDOG_HISTORY", "/home/dan/watchdog/history.jsonl")   # check transitions for the admin page
 

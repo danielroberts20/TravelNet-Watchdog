@@ -37,13 +37,15 @@ const empty = (text) => h('p', { class: 'empty' }, text);
 
 // ---------- auth + fetch --------------------------------------------------------------------------------------------
 function token() { return sessionStorage.getItem('wdToken') || ''; }
+let tailnetLogin = null;     // set when Tailscale Serve already identified the owner: no token needed
+const unlocked = () => !!token() || !!tailnetLogin;
 function api(url, opts, interactive) {
   opts = opts || {};
   const t = token();
-  if (!t) { if (interactive) showUnlock(); return Promise.reject(new Error('no token')); }
-  opts.headers = Object.assign({}, opts.headers, { Authorization: 'Bearer ' + t });
+  if (!t && !tailnetLogin) { if (interactive) showUnlock(); return Promise.reject(new Error('no token')); }
+  if (t) opts.headers = Object.assign({}, opts.headers, { Authorization: 'Bearer ' + t });
   return fetch(url, opts).then((r) => {
-    if (r.status === 401) { sessionStorage.removeItem('wdToken'); renderAuth(); }
+    if (r.status === 401) { sessionStorage.removeItem('wdToken'); if (!t) tailnetLogin = null; renderAuth(); }
     return r;
   });
 }
@@ -54,7 +56,9 @@ function detail(url) {
   return api(url, {}, false).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 }
 function renderAuth() {
-  mount('#auth', token()
+  mount('#auth', tailnetLogin && !token()
+    ? [h('span', { class: 'ok', title: 'Tailscale identified you, no token needed' }, 'unlocked via Tailscale')]
+    : token()
     ? [h('span', { class: 'ok' }, 'unlocked'), h('button', { onclick: lock }, 'Lock')]
     : [h('span', {}, 'read-only'), h('button', { onclick: showUnlock }, 'Unlock')]);
 }
@@ -78,25 +82,25 @@ function unlockSubmit(e) {
 }
 const currentTab = () => (TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview');
 function loadHistory() {
-  if (!token()) return Promise.resolve();
+  if (!unlocked()) return Promise.resolve();
   return detail('/history?hours=' + $('#hist-hours').value).then((j) => { X.history = j; if (D) { renderChecks(); renderTrend(); } });
 }
 function loadIncidents() {
-  if (!token()) return Promise.resolve();
+  if (!unlocked()) return Promise.resolve();
   return detail('/incidents?n=300').then((j) => { X.incidents = j && j.incidents; if (D) renderIncidents(); });
 }
 function loadSystem() {
-  if (!token()) return Promise.resolve();
+  if (!unlocked()) return Promise.resolve();
   return Promise.all([detail('/self'), detail('/settings')]).then(([a, b]) => { X.self = a; X.settings = b && b.settings; if (D) renderSystem(); });
 }
 function loadActions() {
-  if (!token()) return Promise.resolve();
+  if (!unlocked()) return Promise.resolve();
   return Promise.all([detail('/actions'), detail('/actions/log?n=30')]).then(([a, l]) => {
     X.actions = a && a.actions; X.actionlog = l && l.entries; if (D) { renderControls(); renderActionLog(); }
   });
 }
 function loadSources() {
-  if (!token() || X.sources) return Promise.resolve();
+  if (!unlocked() || X.sources) return Promise.resolve();
   return detail('/logs/sources').then((j) => {
     X.sources = j && j.sources;
     if (X.sources) { const sel = $('#log-source'), keep = sel.value; sel.replaceChildren(...X.sources.map((n) => h('option', { value: n }, n))); sel.value = X.sources.includes(keep) ? keep : 'watchdog'; }
@@ -219,7 +223,7 @@ const winLabel = (hours) => (hours >= 48 ? Math.round(hours / 24) + ' d' : hours
 
 function renderChecks() {
   const hs = X.history, BINS = 96;
-  $('#hist-note').textContent = hs ? '' : token() ? 'Loading history…' : 'Unlock to see history and uptime.';
+  $('#hist-note').textContent = hs ? '' : unlocked() ? 'Loading history…' : 'Unlock to see history and uptime.';
   mount('#checks', CHECK_LABELS.map(([k, label]) => {
     const c = (D.checks && D.checks[k]) || { ok: D[k + '_ok'], detail: D[k + '_detail'] };
     const cls = c.ok === true ? 'ok' : c.ok === false ? 'fail' : '';
@@ -307,7 +311,7 @@ function renderIncidents() {
     sel.replaceChildren(h('option', { value: '' }, 'all signals'), ...signals.map((n) => h('option', { value: n }, n)));
     sel.value = signals.includes(keep) ? keep : '';
   }
-  $('#incident-note').textContent = X.incidents ? list.length + ' recorded, newest first' : token() ? 'Loading…' : 'Showing the latest ' + list.length + '. Unlock to see them all.';
+  $('#incident-note').textContent = X.incidents ? list.length + ' recorded, newest first' : unlocked() ? 'Loading…' : 'Showing the latest ' + list.length + '. Unlock to see them all.';
   const shown = sel.value ? list.filter((i) => (i.signals || []).includes(sel.value)) : list;
   const durs = shown.map((i) => i.duration_s).filter((x) => x != null);
   const week = shown.filter((i) => i.start > Date.now() / 1000 - 7 * 86400).length;
@@ -402,14 +406,14 @@ function renderControls() {
          : [h('button', { onclick: () => maint('POST', '/maintenance') }, 'Enable (10 min)'),
             h('button', { onclick: () => maint('POST', '/maintenance?force=1') }, 'Force enable')]));
 
-  const la = D.last_action, busy = !!(la && la.running), unlocked = !!token();
+  const la = D.last_action, busy = !!(la && la.running), isUnlocked = unlocked();
   $('#action-note').textContent = 'These run for real against the live system, whatever the Watchdog\'s own actions mode is (now: ' + (D.action_mode || '?') +
     '). One action at a time. Every request, including refused ones, is kept in the history below.';
   mount('#action-running', busy ? h('div', { class: 'running' }, 'Running: ' + la.name + ' for ' + dur(Date.now() / 1000 - la.started_at) + '…') : null);
   mount('#actions', (X.actions || ACTION_FALLBACK).map((a) => {
     const cool = a.cooldown_left_s || 0;
     const b = h('button', { onclick: () => openConfirm(a) }, 'Run…');
-    b.disabled = busy || cool > 0 || !unlocked;
+    b.disabled = busy || cool > 0 || !isUnlocked;
     return h('div', { class: 'act ' + a.risk },
       h('div', { class: 't' }, a.label),
       a.description ? h('div', { class: 'd' }, a.description) : h('div', { class: 'd' }),
@@ -417,7 +421,7 @@ function renderControls() {
         cool > 0 ? chip('available again in ' + dur(cool), 'warn') : null),
       b);
   }));
-  if (!unlocked) $('#action-note').textContent += ' Unlock to run anything.';
+  if (!isUnlocked) $('#action-note').textContent += ' Unlock to run anything.';
 }
 
 function openConfirm(a) { pendingAction = a; renderConfirm(); }
@@ -451,7 +455,7 @@ function maint(method, url) { api(url, { method }, true).then(() => refresh().th
 
 function renderActionLog() {
   const list = X.actionlog;
-  if (!list) return mount('#action-log', empty(token() ? 'Loading…' : 'Unlock to see what has been done from this page.'));
+  if (!list) return mount('#action-log', empty(unlocked() ? 'Loading…' : 'Unlock to see what has been done from this page.'));
   if (!list.length) return mount('#action-log', empty('Nothing has been done from this page yet.'));
   const cls = { ok: 'ok', failed: 'fail', refused: 'warn', started: 'muted', on: 'warn', forced: 'warn', off: 'ok' };
   mount('#action-log', h('div', { class: 'alog' }, list.map((e) => h('div', { class: 'row' },
@@ -460,15 +464,15 @@ function renderActionLog() {
     h('span', { class: cls[e.status] || 'muted' }, e.status),
     e.detail ? h('span', { class: 'muted' }, e.detail) : null,
     e.duration_s != null ? h('span', { class: 'muted' }, dur(e.duration_s)) : null,
-    e.ip ? h('span', { class: 'ip' }, e.ip) : null))));
+    (e.ip || e.via) ? h('span', { class: 'ip', title: e.via || '' }, e.via && e.via !== 'token' ? e.via.replace('tailscale:', '') : e.ip) : null))));
 }
 
 // ---------- render: system -------------------------------------------------------------------------------------------------
 function renderSystem() {
   const s = X.self;
   if (!s) {
-    const note = empty(token() ? 'Loading…' : 'Unlock to see the Watchdog Pi’s own health and settings.');
-    mount('#self', note); mount('#settings', empty(token() ? 'Loading…' : 'Unlock to see the settings.'));
+    const note = empty(unlocked() ? 'Loading…' : 'Unlock to see the Watchdog Pi’s own health and settings.');
+    mount('#self', note); mount('#settings', empty(unlocked() ? 'Loading…' : 'Unlock to see the settings.'));
     return;
   }
   const gb = (b) => (b / 1e9).toFixed(1) + ' GB';
@@ -554,7 +558,7 @@ $('#unlock-cancel').addEventListener('click', () => { $('#unlock').hidden = true
 $('#hist-hours').addEventListener('change', () => { X.history = null; if (D) { renderChecks(); renderTrend(); } loadHistory(); });
 $('#incident-filter').addEventListener('change', () => { if (D) renderIncidents(); });
 setInterval(() => {            // the heavier detail changes slowly: once a minute is plenty
-  if (document.hidden || !token()) return;
+  if (document.hidden || !unlocked()) return;
   loadHistory();
   const t = currentTab();
   if (t === 'incidents') loadIncidents();
@@ -562,8 +566,8 @@ setInterval(() => {            // the heavier detail changes slowly: once a minu
   if (t === 'controls') loadActions();
 }, 60000);
 
-renderAuth();
-showTab();
-loadHistory();
-refresh();
+// If Tailscale Serve already told the Watchdog who is calling and it is the owner, no token is needed.
+fetch('/whoami', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+  .then((j) => { tailnetLogin = j && j.tailscale ? j.login : null; })
+  .then(() => { renderAuth(); showTab(); loadHistory(); refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 10000);
