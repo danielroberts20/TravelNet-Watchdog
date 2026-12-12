@@ -63,6 +63,7 @@ PREFECT_ALERT_THRESHOLD = 3   # consecutive failures before alert
 # --- Incident history (incidents.py): closed outages as JSON lines, the open one saved as it changes ---
 INCIDENT_LOG_PATH = os.getenv("WATCHDOG_INCIDENT_LOG", "/home/dan/watchdog/incidents.jsonl")
 INCIDENT_OPEN_PATH = os.getenv("WATCHDOG_INCIDENT_OPEN", "/home/dan/watchdog/incident_open.json")
+HISTORY_PATH = os.getenv("WATCHDOG_HISTORY", "/home/dan/watchdog/history.jsonl")   # check transitions for the admin page
 
 # --- Escalation state and the power-cycle cap ---
 STATE_PATH = os.getenv("WATCHDOG_STATE_PATH", "/home/dan/watchdog/state.json")

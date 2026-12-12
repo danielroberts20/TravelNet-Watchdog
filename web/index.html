@@ -11,7 +11,14 @@
 <header class="top">
   <h1>Watchdog</h1>
   <div id="badges" class="badges"></div>
+  <div id="auth" class="auth"></div>
 </header>
+<form id="unlock" class="card unlock" hidden>
+  <label>Control token <input id="unlock-token" type="password" autocomplete="current-password" aria-label="Control token"></label>
+  <button type="submit">Unlock</button>
+  <button type="button" id="unlock-cancel">Cancel</button>
+  <span id="unlock-msg" class="note"></span>
+</form>
 
 <section id="banner" class="banner muted-banner" aria-live="polite">Loading…</section>
 
@@ -20,25 +27,39 @@
   <button data-tab="incidents" role="tab">Incidents</button>
   <button data-tab="recovery" role="tab">Recovery</button>
   <button data-tab="controls" role="tab">Controls</button>
+  <button data-tab="system" role="tab">System</button>
   <button data-tab="logs" role="tab">Logs</button>
 </nav>
 
 <main>
   <div id="tab-overview" class="tab" hidden>
-    <div class="card"><h2>Checks</h2><div id="checks" class="grid"></div></div>
-    <div class="card"><h2>TravelNet host</h2><div id="host"></div></div>
+    <div class="card">
+      <h2>Checks</h2>
+      <div class="toolbar">
+        <label>History <select id="hist-hours"><option value="6">6 hours</option><option value="24" selected>24 hours</option><option value="168">7 days</option><option value="336">14 days</option></select></label>
+        <span id="hist-note"></span>
+      </div>
+      <div id="checks" class="grid"></div>
+    </div>
+    <div class="card"><h2>TravelNet host</h2><div id="host"></div><div id="trend"></div></div>
     <div class="card"><h2>Data freshness</h2><div id="data"></div></div>
     <div class="card"><h2>Certificates</h2><div id="certs"></div></div>
   </div>
 
   <div id="tab-incidents" class="tab" hidden>
     <div id="incident-open"></div>
-    <div class="card"><h2>Recent incidents</h2><div id="incident-list"></div></div>
+    <div class="card">
+      <h2>Incident history</h2>
+      <div id="incident-summary"></div>
+      <div class="toolbar"><label>Show <select id="incident-filter"><option value="">all signals</option></select></label><span id="incident-note"></span></div>
+      <div id="incident-list"></div>
+    </div>
   </div>
 
   <div id="tab-recovery" class="tab" hidden>
     <div class="card"><h2>Host monitor cross-check</h2><div id="xcheck"></div></div>
     <div class="card"><h2>Container recovery</h2><div id="containers"></div></div>
+    <div class="card"><h2>Recovery coordinator</h2><div id="coord"></div></div>
     <div class="card"><h2>Approve from phone</h2><div id="approvals"></div></div>
     <div class="card"><h2>Last manual action</h2><div id="last-action"></div></div>
   </div>
@@ -50,6 +71,11 @@
       <p class="note" id="action-note"></p>
       <div id="actions" class="grid actions"></div>
     </div>
+  </div>
+
+  <div id="tab-system" class="tab" hidden>
+    <div class="card"><h2>Watchdog Pi</h2><div id="self"></div></div>
+    <div class="card"><h2>Settings (read-only)</h2><div id="settings"></div></div>
   </div>
 
   <div id="tab-logs" class="tab" hidden>

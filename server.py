@@ -15,7 +15,10 @@ from logtools import tail_bytes, tail_lines
 import actions as _actions
 import recovery_state
 from notify import notify as _notify
-from config import CONTROL_BIND_HOST, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
+from config import CONTROL_BIND_HOST, INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
+import adminview
+import history
+from incidents import IncidentLog
 import approvals
 import coordinator
 
@@ -306,9 +309,35 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._get_logs(path, query)
 
+        elif path in ("/history", "/incidents", "/self", "/settings"):
+            if not self._require_token():
+                return
+            self._get_detail(path, query)
+
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _get_detail(self, path, query):
+        """Read-only detail for the admin page. All of it needs the control token."""
+        def number(name, default, lo, hi):
+            try:
+                return max(lo, min(float(query.get(name, [default])[0]), hi))
+            except ValueError:
+                return default
+        try:
+            if path == "/history":
+                self._json_response(200, history.HISTORY.view(time.time(), number("hours", 24, 1, 336)))
+            elif path == "/incidents":
+                n = int(number("n", 100, 1, 300))
+                self._json_response(200, {"incidents": IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH).recent(n)})
+            elif path == "/self":
+                self._json_response(200, adminview.self_health())
+            else:
+                import config
+                self._json_response(200, {"settings": adminview.safe_settings(config)})
+        except Exception as e:
+            self._json_response(500, {"error": f"{type(e).__name__}"})
 
     def _serve_web(self, name: str):
         ctype = _WEB_FILES.get(name)
