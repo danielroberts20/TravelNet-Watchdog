@@ -348,3 +348,26 @@ def test_the_signature_is_never_logged(wd, caplog):
     s.approve(p.id, sig, T + 1)
     wd._approvals_step(T + 2, lambda t, b: pushes.append(b), store=s, mode="live", fns={"restart_stack": lambda: (True, "ok")})
     assert sig not in caplog.text and not any(sig in b for b in pushes)
+
+
+def test_a_proposal_made_by_the_test_route_is_announced_once_with_a_button(wd):
+    pushes, buttons = [], []
+    s = make_store()
+    p = s.propose("selftest", "", "end-to-end test", T)                       # what POST /approvals/test does: no push of its own
+    assert pushes == [] and buttons == []
+    args = dict(store=s, mode="live", fns={"selftest": lambda: (True, "pong")}, push_actions=lambda t_, b, a: buttons.append(a), base_url="http://x:1")
+    wd._approvals_step(T + 1, lambda t_, b: pushes.append(b), **args)
+    assert len(buttons) == 1 and p.id in buttons[0][0]["url"]
+    wd._approvals_step(T + 2, lambda t_, b: pushes.append(b), **args)
+    assert len(buttons) == 1                                                  # not announced twice
+    s.approve(p.id, s.sign(p), T + 3)
+    assert wd._approvals_step(T + 4, lambda t_, b: pushes.append(b), **args) == "approved:selftest"
+    assert any("run a harmless self-test (gate ping): done" in b for b in pushes)
+
+
+def test_a_test_route_proposal_in_shadow_is_described_not_buttoned(wd):
+    pushes, buttons = [], []
+    s = make_store()
+    s.propose("selftest", "", "end-to-end test", T)
+    wd._approvals_step(T + 1, lambda t_, b: pushes.append(b), store=s, mode="shadow", push_actions=lambda *a: buttons.append(a), base_url="http://x:1")
+    assert buttons == [] and any("Would ask you to approve" in b for b in pushes)

@@ -33,6 +33,7 @@ class Proposal:
     expires: float
     status: str = "pending"            # pending -> approved -> done | pending -> expired | dead
     bad: int = 0
+    announced: bool = False             # has the push for it been sent?
     lines: list = field(default_factory=list)
 
     def label(self) -> str:
@@ -96,6 +97,15 @@ class ApprovalStore:
                 return 403, "bad signature"
             p.status = "approved"
             return 200, f"approved: {p.label()}"
+
+    def take_unannounced(self, now: float) -> list[Proposal]:
+        """Pending proposals nobody has been told about yet (for example one made by the test route), marked as announced."""
+        with self._lock:
+            self._expire_locked(now)
+            out = [p for p in self._items.values() if p.status == "pending" and not p.announced]
+            for p in out:
+                p.announced = True
+            return out
 
     def take_approved(self, now: float) -> list[Proposal]:
         with self._lock:
