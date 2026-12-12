@@ -230,352 +230,13 @@ _ACTION_MAP = {
 }
 
 
-_DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Watchdog</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#0f0f0f;color:#e0e0e0;font-family:'Courier New',Courier,monospace;font-size:14px;padding:16px;max-width:900px;margin:0 auto}
-h1{color:#e0e0e0;font-size:18px;margin-bottom:16px;letter-spacing:2px}
-.section{background:#1e1e1e;border-radius:4px;padding:16px;margin-bottom:14px}
-.section h2{font-size:11px;text-transform:uppercase;color:#555;margin-bottom:12px;letter-spacing:2px}
-.ok{color:#00ff88}
-.fail{color:#ff4444}
-.warn{color:#ffaa00}
-.muted{color:#555}
-.checks{display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-top:12px}
-.checks-summary{cursor:pointer;display:flex;align-items:center;gap:8px;font-size:13px;user-select:none}
-.checks-summary .pill{width:9px;height:9px;border-radius:50%;background:currentColor}
-.checks-summary .chev{font-size:10px;color:#555;transition:transform .15s;margin-left:2px}
-.checks-summary.expanded .chev{transform:rotate(90deg)}
-.check{display:flex;align-items:baseline;gap:6px}
-.check .sym{font-size:16px}
-.check .lbl{color:#888;font-size:12px}
-.check .det{color:#555;font-size:11px}
-.meta-row{margin-top:10px;font-size:11px;color:#555}
-button{font-family:inherit;font-size:12px;padding:7px 12px;border:1px solid #333;border-radius:4px;cursor:pointer;background:#252525;color:#e0e0e0}
-button:hover:not(:disabled){background:#303030}
-button:disabled{opacity:0.35;cursor:not-allowed}
-button.armed{color:#ffaa00;border-color:#ffaa00}
-.maint-status{font-size:14px;margin-bottom:10px;min-height:20px}
-.maint-btns{display:flex;gap:8px;flex-wrap:wrap}
-.act-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-.last-act .name{font-size:14px}
-.last-act .ts{font-size:11px;color:#555;margin-top:4px}
-.last-act .det{font-size:11px;color:#888;margin-top:4px;word-break:break-all}
-.log-ctrl{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:8px}
-.log-ctrl label{font-size:12px;color:#888}
-.log-ctrl select{font-family:inherit;font-size:12px;background:#252525;color:#e0e0e0;border:1px solid #333;border-radius:4px;padding:4px 6px}
-.log-ctrl input[type=checkbox]{margin-right:4px}
-pre{font-family:'Courier New',Courier,monospace;font-size:11px;line-height:1.5;background:#0a0a0a;padding:12px;border-radius:4px;max-height:420px;overflow-y:auto;white-space:pre-wrap;word-break:break-all}
-.le{color:#ff4444}
-.lw{color:#ffaa00}
-@media(max-width:480px){.act-grid{grid-template-columns:1fr 1fr}.checks{gap:10px}}
-</style>
-</head>
-<body>
-<h1>WATCHDOG</h1>
-
-<div class="section">
-  <h2>Checks</h2>
-  <div class="checks-summary" id="checks-summary" onclick="toggleChecksExpanded()">
-    <span class="muted">Loading...</span>
-  </div>
-  <div class="checks" id="checks" style="display:none"></div>
-  <div class="meta-row" id="meta-row"></div>
-</div>
-
-<div class="section" id="certs-section" style="display:none">
-  <h2>TLS Certs</h2>
-  <div id="certs-list"></div>
-</div>
-
-<div class="section">
-  <h2>Maintenance Mode</h2>
-  <div class="maint-status" id="maint-status"><span class="muted">Loading...</span></div>
-  <div class="maint-btns">
-    <button id="btn-maint-enable" onclick="toggleMaintenance()" style="display:none">Enable</button>
-    <button id="btn-maint-force" onclick="forceMaintenance()" style="display:none">Force Enable</button>
-    <button id="btn-maint-clear" onclick="clearMaintenance()" style="display:none">Clear</button>
-  </div>
-</div>
-
-<div class="section">
-  <h2>Last Manual Action</h2>
-  <div class="last-act" id="last-act"><span class="muted">None</span></div>
-</div>
-
-<div class="section">
-  <h2>Actions</h2>
-  <div class="act-grid">
-    <button onclick="triggerAction('restart-docker',this)">Restart Docker</button>
-    <button onclick="triggerAction('rebuild-docker',this)">Rebuild Docker</button>
-    <button onclick="triggerAction('reboot-travelnet',this)">Reboot Pi</button>
-    <button onclick="triggerAction('power-cycle',this)">Power Cycle</button>
-    <button onclick="triggerAction('wake-pc',this)">Wake PC</button>
-    <button onclick="triggerAction('shutdown-pc',this)">Shutdown PC</button>
-  </div>
-</div>
-
-<div class="section">
-  <h2>Logs</h2>
-  <div class="log-ctrl">
-    <label>Lines:
-      <select id="log-n" onchange="fetchLogs()">
-        <option value="50">50</option>
-        <option value="100" selected>100</option>
-        <option value="200">200</option>
-        <option value="500">500</option>
-      </select>
-    </label>
-    <label><input type="checkbox" id="log-auto" onchange="toggleLogAuto()"> Auto-refresh (10s)</label>
-    <button onclick="fetchLogs()" style="padding:4px 10px">Refresh</button>
-  </div>
-  <pre id="log-pre"><span class="muted">Loading...</span></pre>
-</div>
-
-<script>
-var _confirmTimers = {};
-var _logTimer = null;
-var _cntdwnTimer = null;
-var _cntdwnUntil = null;
-var _checksExpanded = false;
-
-function toggleChecksExpanded(){
-  _checksExpanded = !_checksExpanded;
-  document.getElementById('checks').style.display = _checksExpanded ? 'flex' : 'none';
-  document.getElementById('checks-summary').classList.toggle('expanded', _checksExpanded);
-}
-
-function wdToken(){ return sessionStorage.getItem('wdToken') || ''; }
-function api(url, opts, interactive){
-  opts = opts || {};
-  var t = wdToken();
-  if(!t && interactive){
-    t = (window.prompt('Control token') || '').trim();
-    if(t){ sessionStorage.setItem('wdToken', t); }
-  }
-  if(!t){ return Promise.reject(new Error('no token')); }
-  opts.headers = Object.assign({}, opts.headers, {'Authorization': 'Bearer ' + t});
-  return fetch(url, opts).then(function(r){
-    if(r.status === 401){ sessionStorage.removeItem('wdToken'); }
-    return r;
-  });
-}
-
-function esc(s){
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
-
-function statusRefresh(){
-  fetch('/status').then(function(r){return r.json();}).then(function(d){
-    renderChecks(d);
-    renderCerts(d);
-    renderMaintenance(d);
-    renderLastAction(d);
-    renderActionButtons(d);
-  }).catch(function(){});
-}
-
-function renderChecks(d){
-  var checks = [
-    {label:'Internet',        ok:d.internet_ok,      det:d.internet_detail||''},
-    {label:'LAN',             ok:d.lan_ok,           det:d.lan_detail||''},
-    {label:'Tailscale',       ok:d.tailscale_ok,     det:d.tailscale_detail||''},
-    {label:'API',             ok:d.api_ok,           det:d.api_detail||''},
-    {label:'Shelly',          ok:d.shelly_ok,        det:d.shelly_detail||''},
-    {label:'Cloudflare',      ok:d.cloudflare_ok,    det:d.cloudflare_detail||''},
-    {label:'Prefect',         ok:d.prefect_ok,       det:d.prefect_failures>0?d.prefect_failures+' failures':''},
-    {label:'SSH (Tailscale)', ok:d.ssh_tailscale_ok, det:d.ssh_detail||''},
-    {label:'SSH (LAN)',       ok:d.ssh_lan_ok,       det:d.ssh_detail||''},
-  ];
-  var html = '';
-  var healthy = 0, failed = 0;
-  for(var i=0;i<checks.length;i++){
-    var c = checks[i];
-    var sym,cls;
-    if(c.ok===true){sym='&#10003;';cls='ok';healthy++;}
-    else if(c.ok===false){sym='&#10007;';cls='fail';failed++;}
-    else{sym='?';cls='muted';}
-    html += '<div class="check"><span class="sym '+cls+'">'+sym+'</span>'
-          + '<span class="lbl">'+c.label+'</span>';
-    if(c.det) html += '<span class="det">'+esc(c.det)+'</span>';
-    html += '</div>';
-  }
-  document.getElementById('checks').innerHTML = html;
-
-  var total = healthy + failed;
-  var sumCls = total===0 ? 'muted' : (failed>0 ? 'fail' : 'ok');
-  var sumText = total===0 ? 'No data yet' : (healthy+'/'+total+' healthy');
-  document.getElementById('checks-summary').className = 'checks-summary' + (_checksExpanded?' expanded':'');
-  document.getElementById('checks-summary').innerHTML =
-    '<span class="pill '+sumCls+'"></span>'
-    + '<span class="'+sumCls+'">'+sumText+'</span>'
-    + '<span class="chev">&#9656;</span>';
-
-  var cf = d.consecutive_failures||0;
-  var lc = d.last_check_at ? new Date(d.last_check_at).toLocaleTimeString() : '—';
-  document.getElementById('meta-row').textContent =
-    'Consecutive failures: '+cf+' | Last check: '+lc;
-}
-
-function renderCerts(d){
-  var certs = d.certs || [];
-  var sec = document.getElementById('certs-section');
-  if(!sec) return;
-  if(certs.length===0){sec.style.display='none';return;}
-  sec.style.display='';
-  var clsMap = {ok:'ok',warn:'warn',critical:'fail',expired:'fail',missing:'muted',error:'muted'};
-  var symMap = {ok:'&#10003;',warn:'!',critical:'&#10007;',expired:'&#10007;',missing:'?',error:'?'};
-  var html = '<div class="checks">';
-  for(var i=0;i<certs.length;i++){
-    var c = certs[i];
-    var cls = clsMap[c.status]||'muted';
-    var sym = symMap[c.status]||'?';
-    var det = c.days_remaining!=null
-      ? c.days_remaining+'d (expires '+esc(c.expiry_date||'')+')'
-      : esc(c.status);
-    html += '<div class="check">'
-      +'<span class="sym '+cls+'">'+sym+'</span>'
-      +'<span class="lbl">'+esc(c.name)+'</span>'
-      +'<span class="det">'+det+'</span>'
-      +'</div>';
-  }
-  html += '</div>';
-  document.getElementById('certs-list').innerHTML = html;
-}
-
-function renderMaintenance(d){
-  var active = d.maintenance_mode;
-  var until  = d.maintenance_until;
-  var forced = d.maintenance_forced;
-  var status  = document.getElementById('maint-status');
-  var btnEn   = document.getElementById('btn-maint-enable');
-  var btnFo   = document.getElementById('btn-maint-force');
-  var btnCl   = document.getElementById('btn-maint-clear');
-  if(active){
-    var secs = Math.max(0,Math.round(until - Date.now()/1000));
-    status.innerHTML = '<span class="warn">ACTIVE</span>'+(forced?' <span class="muted">(forced)</span>':'')+
-      ' — expires in <span id="cntdwn">'+secs+'</span>s';
-    btnEn.style.display='none';
-    btnFo.style.display='none';
-    btnCl.style.display='';
-    startCountdown(until);
-  } else {
-    status.innerHTML = '<span class="muted">Inactive</span>';
-    btnEn.style.display='';
-    btnFo.style.display='';
-    btnCl.style.display='none';
-    stopCountdown();
-  }
-}
-
-function startCountdown(until){
-  _cntdwnUntil = until;
-  if(_cntdwnTimer) return;
-  _cntdwnTimer = setInterval(function(){
-    var el = document.getElementById('cntdwn');
-    if(!el){stopCountdown();return;}
-    var secs = Math.max(0,Math.round(_cntdwnUntil - Date.now()/1000));
-    el.textContent = secs;
-    if(secs<=0) stopCountdown();
-  },1000);
-}
-function stopCountdown(){
-  if(_cntdwnTimer){clearInterval(_cntdwnTimer);_cntdwnTimer=null;}
-  _cntdwnUntil=null;
-}
-
-function renderLastAction(d){
-  var la = d.last_action;
-  var el = document.getElementById('last-act');
-  if(!la||!la.name){el.innerHTML='<span class="muted">None</span>';return;}
-  var started = la.started_at ? new Date(la.started_at*1000).toLocaleTimeString() : '—';
-  var finished = la.finished_at ? new Date(la.finished_at*1000).toLocaleTimeString() : '—';
-  var stHtml;
-  if(la.running) stHtml='<span class="warn">Running…</span>';
-  else if(la.success===true) stHtml='<span class="ok">&#10003; Success</span>';
-  else if(la.success===false) stHtml='<span class="fail">&#10007; Failed</span>';
-  else stHtml='<span class="muted">—</span>';
-  el.innerHTML = '<div class="name">'+esc(la.name)+' '+stHtml+'</div>'
-    +'<div class="ts">Started: '+started+(la.running?'':' | Finished: '+finished)+'</div>'
-    +(la.detail?'<div class="det">'+esc(la.detail)+'</div>':'');
-}
-
-function renderActionButtons(d){
-  var running = d.last_action && d.last_action.running;
-  document.querySelectorAll('.act-grid button').forEach(function(b){
-    if(!b._armed) b.disabled = running;
-  });
-}
-
-function triggerAction(action,btn){
-  if(_confirmTimers[action]){
-    clearTimeout(_confirmTimers[action]);
-    delete _confirmTimers[action];
-    btn.textContent = btn._orig;
-    btn.classList.remove('armed');
-    btn._armed = false;
-    api('/action/'+action+'?confirm=yes',{method:'POST'},true)
-      .then(function(r){return r.json();})
-      .then(function(){setTimeout(statusRefresh,600);})
-      .catch(function(){});
-  } else {
-    btn._orig = btn.textContent;
-    btn.textContent = 'Confirm? ('+btn._orig+')';
-    btn.classList.add('armed');
-    btn._armed = true;
-    _confirmTimers[action] = setTimeout(function(){
-      btn.textContent = btn._orig;
-      btn.classList.remove('armed');
-      btn._armed = false;
-      delete _confirmTimers[action];
-    },5000);
-  }
-}
-
-function toggleMaintenance(){
-  api('/maintenance',{method:'POST'},true).then(statusRefresh).catch(function(){});
-}
-function forceMaintenance(){
-  api('/maintenance?force=1',{method:'POST'},true).then(statusRefresh).catch(function(){});
-}
-function clearMaintenance(){
-  api('/maintenance',{method:'DELETE'},true).then(statusRefresh).catch(function(){});
-}
-
-function fetchLogs(auto){
-  var n = document.getElementById('log-n').value;
-  api('/logs?n='+n, {}, auto !== false).then(function(r){return r.json();}).then(function(d){
-    var pre = document.getElementById('log-pre');
-    if(!d.lines||d.lines.length===0){pre.innerHTML='<span class="muted">No log lines.</span>';return;}
-    pre.innerHTML = d.lines.map(function(line){
-      var e = esc(line);
-      if(/ERROR/.test(line)) return '<span class="le">'+e+'</span>';
-      if(/WARNING/.test(line)) return '<span class="lw">'+e+'</span>';
-      return e;
-    }).join('\\n');
-    pre.scrollTop = pre.scrollHeight;
-  }).catch(function(){});
-}
-
-function toggleLogAuto(){
-  if(document.getElementById('log-auto').checked){
-    _logTimer = setInterval(function(){fetchLogs(false);},10000);
-  } else {
-    if(_logTimer){clearInterval(_logTimer);_logTimer=null;}
-  }
-}
-
-statusRefresh();
-setInterval(statusRefresh,15000);
-fetchLogs(false);
-</script>
-</body>
-</html>"""
+# The admin page is plain static files in ./web (no build step). Only these names are served, so no path is ever
+# built from the request and nothing outside the folder can be read.
+_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+_WEB_FILES = {"index.html": "text/html; charset=utf-8", "app.css": "text/css; charset=utf-8",
+              "app.js": "application/javascript; charset=utf-8"}
+_WEB_CSP = ("default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; "
+            "img-src 'self' data:; frame-ancestors 'none'")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -612,13 +273,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
 
-        if path == "/":
-            body = _DASHBOARD_HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        if path == "/" or path.startswith("/web/"):
+            self._serve_web("index.html" if path == "/" else path[len("/web/"):])
 
         elif path == "/compute/last-wol":
             self._json_response(200, {"timestamp": get_last_wol()})
@@ -653,6 +309,26 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _serve_web(self, name: str):
+        ctype = _WEB_FILES.get(name)
+        try:
+            if ctype is None:
+                raise FileNotFoundError(name)
+            with open(os.path.join(_WEB_DIR, name), "rb") as f:
+                body = f.read()
+        except OSError:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Security-Policy", _WEB_CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _get_logs(self, path, query):
         if path == "/logs":

@@ -1,0 +1,325 @@
+'use strict';
+/* Watchdog admin page. No dependencies, no inline scripts or styles (the server sends a strict CSP).
+   Everything is built with DOM calls, never innerHTML, so nothing from /status or the logs can inject markup. */
+
+const $ = (s) => document.querySelector(s);
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'style') Object.assign(el.style, v);
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+function mount(sel, ...nodes) { const el = $(sel); el.replaceChildren(...nodes.flat().filter(Boolean)); }
+
+// ---------- formatting ----------------------------------------------------------------------------------------------
+function dur(s) {
+  if (s == null) return '?';
+  s = Math.round(s);
+  if (s < 90) return s + ' s';
+  if (s < 5400) return Math.round(s / 60) + ' min';
+  if (s < 172800) return (s / 3600).toFixed(1).replace(/\.0$/, '') + ' h';
+  return Math.round(s / 86400) + ' d';
+}
+const when = (epoch) => (epoch == null ? '—' : new Date(epoch * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }));
+const clock = (epoch) => (epoch == null ? '—' : new Date(epoch * 1000).toLocaleTimeString());
+const nice = (k) => String(k).replace(/_/g, ' ');
+const empty = (text) => h('p', { class: 'empty' }, text);
+
+// ---------- auth + fetch --------------------------------------------------------------------------------------------
+function token() { return sessionStorage.getItem('wdToken') || ''; }
+function api(url, opts, interactive) {
+  opts = opts || {};
+  let t = token();
+  if (!t && interactive) {
+    try { t = (window.prompt('Control token') || '').trim(); } catch (e) { t = ''; }
+    if (t) sessionStorage.setItem('wdToken', t);
+  }
+  if (!t) return Promise.reject(new Error('no token'));
+  opts.headers = Object.assign({}, opts.headers, { Authorization: 'Bearer ' + t });
+  return fetch(url, opts).then((r) => {
+    if (r.status === 401) sessionStorage.removeItem('wdToken');
+    return r;
+  });
+}
+
+// ---------- state + polling -----------------------------------------------------------------------------------------
+let D = null;            // last /status
+let fetchedAt = 0;       // browser time of the last good /status
+let lastError = null;
+
+function refresh() {
+  return fetch('/status', { cache: 'no-store' })
+    .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then((d) => { D = d; fetchedAt = Date.now(); lastError = null; })
+    .catch((e) => { lastError = e.message || String(e); })
+    .then(render);
+}
+
+// ---------- verdict -------------------------------------------------------------------------------------------------
+const CHECK_LABELS = [
+  ['internet', 'Internet'], ['lan', 'LAN'], ['tailscale', 'Tailscale'], ['api', 'API'], ['shelly', 'Shelly plug'],
+  ['cloudflare', 'Cloudflare'], ['prefect', 'Prefect'], ['ssh_tailscale', 'SSH (Tailscale)'], ['ssh_lan', 'SSH (LAN)'],
+];
+
+function staleStreams(d) {
+  const s = (d.data && d.data.streams) || {};
+  return Object.keys(s).filter((k) => s[k].age_s != null && s[k].limit_h && s[k].age_s > s[k].limit_h * 3600);
+}
+
+function verdict(d) {
+  const checkAge = d.last_check_at ? (Date.now() - Date.parse(d.last_check_at)) / 1000 : null;
+  const inc = d.incidents && d.incidents.open;
+  const failing = CHECK_LABELS.filter(([k]) => (d.checks && d.checks[k] ? d.checks[k].ok : d[k + '_ok']) === false).map((x) => x[1]);
+  const reasons = [];
+  if (failing.length) reasons.push(failing.join(', ') + ' failing');
+  const stale = staleStreams(d);
+  if (stale.length) reasons.push('data overdue: ' + stale.map(nice).join(', '));
+  const host = d.host || {};
+  if (host.storage_trouble) reasons.push('host storage trouble');
+  if (host.overloaded) reasons.push('host overloaded');
+  if (d.xcheck && d.xcheck.disagreements && d.xcheck.disagreements.length) reasons.push('host monitor disagrees');
+  const badCert = (d.certs || []).filter((c) => c.status && c.status !== 'ok');
+  if (badCert.length) reasons.push('certificate ' + badCert[0].status);
+  if (lastError) reasons.push('page cannot reach the Watchdog');
+  if (checkAge != null && checkAge > 300) reasons.push('last check ' + dur(checkAge) + ' ago, the loop may be stuck');
+  if (d.maintenance_mode) return { cls: 'warn', title: 'Maintenance mode', sub: 'The Watchdog is counting nothing and recovering nothing' + (d.maintenance_until ? ' until ' + clock(d.maintenance_until) : '') + '.' };
+  if (inc) return { cls: 'fail', title: 'Incident open', sub: 'Since ' + when(inc.start) + (inc.signals && inc.signals.length ? ' · ' + inc.signals.join(', ') : '') };
+  if (reasons.length) return { cls: 'warn', title: 'Degraded', sub: reasons.join(' · ') };
+  return { cls: 'ok', title: 'All healthy', sub: 'Last check ' + (checkAge == null ? 'unknown' : dur(checkAge) + ' ago') + '.' };
+}
+
+// ---------- widgets -------------------------------------------------------------------------------------------------
+function bar(pct, cls) {
+  const p = pct == null ? 0 : Math.max(0, Math.min(100, pct));
+  return h('div', { class: 'bar ' + (cls || '') }, h('i', { style: { width: p + '%' } }));
+}
+function meter(label, pct, text, warnAt, failAt) {
+  const cls = pct == null ? 'none' : pct >= failAt ? 'fail' : pct >= warnAt ? 'warn' : '';
+  return h('div', { class: 'row' }, h('span', { class: 'lbl' }, label), bar(pct, cls), h('span', { class: 'val' }, text));
+}
+const badge = (text, cls) => h('span', { class: 'badge ' + (cls || '') }, text);
+const chip = (text, cls) => h('span', { class: 'chip ' + (cls || '') }, text);
+const kv = (pairs) => h('div', { class: 'kv' }, pairs.map(([k, v]) => h('span', {}, h('b', {}, k), v)));
+const modeCls = (m) => (m === 'live' ? 'ok' : m ? 'warn' : '');
+
+// ---------- render: chrome ------------------------------------------------------------------------------------------
+function render() {
+  if (!D) {
+    $('#banner').className = 'banner ' + (lastError ? 'fail' : '');
+    mount('#banner', h('div', { class: 'title' }, lastError ? 'Watchdog unreachable' : 'Loading…'), lastError ? h('div', { class: 'sub' }, lastError) : null);
+    return;
+  }
+  const v = verdict(D);
+  $('#banner').className = 'banner ' + v.cls;
+  mount('#banner', h('div', { class: 'title' }, v.title), h('div', { class: 'sub' }, v.sub));
+  mount('#badges',
+    badge('actions: ' + (D.action_mode || '?'), modeCls(D.action_mode)),
+    D.approvals && badge('approvals: ' + D.approvals.mode, modeCls(D.approvals.mode)),
+    D.container_recovery && badge('container recovery: ' + D.container_recovery.mode, modeCls(D.container_recovery.mode)));
+  mount('#foot', 'Refreshes every 10 s while this tab is visible · last update ' + new Date(fetchedAt).toLocaleTimeString() +
+    (lastError ? ' · last attempt failed: ' + lastError : ''));
+  renderChecks(); renderHost(); renderData(); renderCerts();
+  renderIncidents(); renderRecovery(); renderControls();
+}
+
+// ---------- render: overview ----------------------------------------------------------------------------------------
+function renderChecks() {
+  mount('#checks', CHECK_LABELS.map(([k, label]) => {
+    const c = (D.checks && D.checks[k]) || { ok: D[k + '_ok'], detail: D[k + '_detail'] };
+    const cls = c.ok === true ? 'ok' : c.ok === false ? 'fail' : '';
+    return h('div', { class: 'tile ' + cls },
+      h('div', { class: 'name' }, (c.ok === true ? '✓ ' : c.ok === false ? '✗ ' : '? ') + label),
+      c.detail ? h('div', { class: 'det' }, c.detail) : null);
+  }));
+}
+
+function renderHost() {
+  const x = D.host || {};
+  if (!x.known) return mount('#host', empty('The host monitor has not been read yet.'));
+  const m = x.metrics || {};
+  const loadPct = m.load1 != null && m.cpus ? (m.load1 / m.cpus) * 100 : null;
+  mount('#host',
+    kv([['source', x.source || '?'], ['report', x.report_state || '?'], ['ready', String(x.ready)],
+        ['polled', x.polled_at ? dur(Date.now() / 1000 - x.polled_at) + ' ago' : '?']]),
+    meter('CPU load', loadPct, m.load1 != null ? m.load1 + ' of ' + m.cpus + ' cores' : '?', 70, 100),
+    meter('Memory', m.mem_pct, m.mem_pct != null ? m.mem_pct.toFixed(0) + '%' : '?', 80, 92),
+    meter('Swap', m.swap_pct, m.swap_pct != null ? m.swap_pct.toFixed(0) + '%' : '?', 30, 70),
+    (x.storage_trouble || x.overloaded || (x.crashed_checks || []).length) ? h('div', {},
+      x.storage_trouble && chip('storage trouble', 'fail'), x.overloaded && chip('overloaded', 'fail'),
+      (x.crashed_checks || []).map((c) => chip('monitor check crashed: ' + c, 'warn'))) : null,
+    (x.alert_keys || []).length ? h('div', {}, h('span', { class: 'muted' }, 'Host monitor alerts: '), x.alert_keys.map((k) => chip(k, 'warn'))) : null);
+}
+
+function renderData() {
+  const s = (D.data && D.data.streams) || null;
+  if (!D.data || !D.data.known || !s) return mount('#data', empty('Data freshness is unknown (the TravelNet API could not be read).'));
+  mount('#data', Object.keys(s).map((k) => {
+    const { age_s, limit_h } = s[k];
+    if (age_s == null) return meter(nice(k), null, 'no data', 0, 0);
+    const ratio = limit_h ? age_s / (limit_h * 3600) : 0;
+    return meter(nice(k), ratio * 100, dur(age_s) + (limit_h ? ' of ' + dur(limit_h * 3600) : ''), 75, 100);
+  }), h('p', { class: 'note' }, 'Each bar is the age of the newest record against the allowed gap for that stream.'));
+}
+
+function renderCerts() {
+  const certs = D.certs || [];
+  if (!certs.length) return mount('#certs', empty('No certificates are tracked.'));
+  const cls = { ok: 'ok', warn: 'warn', critical: 'fail', expired: 'fail' };
+  mount('#certs', certs.map((c) => h('div', { class: 'row' },
+    h('span', { class: 'lbl' }, c.name), h('span', { class: cls[c.status] || 'muted' }, c.status),
+    h('span', { class: 'muted' }, c.days_remaining != null ? c.days_remaining + ' days left (expires ' + c.expiry_date + ')' : ''))));
+}
+
+// ---------- render: incidents ---------------------------------------------------------------------------------------
+function incidentCard(i, open) {
+  return h('div', { class: 'inc' },
+    h('div', { class: 'when' }, when(i.start) + (open ? ' · still open' : ' · lasted ' + (i.duration_s != null ? dur(i.duration_s) : 'unknown time'))),
+    h('div', {}, (i.signals || []).map((s) => chip(s, 'fail')), (i.host || []).map((s) => chip(nice(s), 'warn')),
+      i.max_failures ? chip('worst streak: ' + i.max_failures + ' failed cycles') : null,
+      i.restarted ? chip('Watchdog restarted mid-incident') : null, i.clock_suspect ? chip('clock jumped, duration unreliable', 'warn') : null),
+    (i.actions || []).length
+      ? h('div', { class: 'note' }, 'What was done: ', (i.actions || []).map((a) => clock(a.at) + ' ' + a.action).join(' · '))
+      : h('div', { class: 'note' }, 'No action was taken.'));
+}
+function renderIncidents() {
+  const inc = D.incidents || {};
+  mount('#incident-open', inc.open ? h('div', { class: 'card' }, h('h2', {}, 'Open incident'), incidentCard(inc.open, true)) : null);
+  const recent = inc.recent || [];
+  mount('#incident-list', recent.length ? recent.map((i) => incidentCard(i, false)) : empty('No incidents recorded.'));
+}
+
+// ---------- render: recovery ----------------------------------------------------------------------------------------
+function renderRecovery() {
+  const x = D.xcheck;
+  if (!x || !x.available) mount('#xcheck', empty('The cross-check has not run yet.'));
+  else mount('#xcheck',
+    kv([['report usable', x.report_usable ? 'yes' : 'no'], ['probed', x.probed_at ? dur(Date.now() / 1000 - x.probed_at) + ' ago' : '?']]),
+    h('div', {}, h('span', { class: 'muted' }, 'Problems the Watchdog sees directly: '),
+      (x.seen || []).length ? x.seen.map((k) => chip(k, 'warn')) : chip('none')),
+    (x.disagreements || []).length
+      ? h('div', {}, h('span', { class: 'muted' }, 'The host monitor does not list: '), x.disagreements.map((k) => chip(k, 'fail')))
+      : h('p', { class: 'note' }, 'The Watchdog and the host monitor agree.'));
+
+  const c = D.container_recovery;
+  if (!c) mount('#containers', empty('Container recovery is not reporting.'));
+  else {
+    const down = Object.keys(c.tracking || {}), restarts = c.restarts || {};
+    mount('#containers',
+      h('p', { class: 'note' }, c.mode === 'live' ? 'Live: a container that stays down is restarted through the gate.'
+        : 'Shadow: decisions are logged, nothing is restarted.'),
+      down.length ? down.map((k) => h('div', { class: 'row' }, h('span', { class: 'lbl' }, k), h('span', { class: 'fail' }, 'down ' + dur(c.tracking[k].down_for_s))))
+        : h('p', { class: 'ok' }, 'Every tracked container is up.'),
+      Object.keys(restarts).length ? h('div', {}, h('span', { class: 'muted' }, 'Restarts in the window: '),
+        Object.keys(restarts).map((k) => chip(k + ' × ' + restarts[k]))) : null);
+  }
+
+  const a = D.approvals;
+  if (!a) mount('#approvals', empty('Approvals are not reporting.'));
+  else mount('#approvals',
+    h('p', { class: 'note' }, a.mode === 'live' ? 'Live: proposals are sent to your phone and approved with a one-time signed link.'
+      : 'Shadow: proposals are logged only.'),
+    (a.pending || []).length ? a.pending.map((p) => h('div', { class: 'row' },
+      h('span', { class: 'lbl' }, p.action + (p.target ? ' ' + p.target : '')),
+      h('span', { class: p.status === 'pending' ? 'warn' : 'muted' }, p.status),
+      h('span', { class: 'muted' }, p.status === 'pending' ? 'expires in ' + dur(p.expires_in_s) : '')))
+      : empty('No proposals are open.'));
+
+  const la = D.last_action;
+  mount('#last-action', !la || !la.name ? empty('No manual action since the Watchdog started.') : h('div', {},
+    h('div', {}, la.name + ' ', la.running ? h('span', { class: 'warn' }, 'running…')
+      : la.success ? h('span', { class: 'ok' }, '✓ succeeded') : h('span', { class: 'fail' }, '✗ failed')),
+    h('div', { class: 'note' }, 'Started ' + clock(la.started_at) + (la.running ? '' : ' · finished ' + clock(la.finished_at))),
+    la.detail ? h('div', { class: 'note' }, la.detail) : null));
+}
+
+// ---------- render + behaviour: controls ----------------------------------------------------------------------------
+const ACTIONS = [
+  ['restart-docker', 'Restart Docker'], ['rebuild-docker', 'Rebuild Docker'], ['reboot-travelnet', 'Reboot TravelNet Pi'],
+  ['power-cycle', 'Power cycle'], ['wake-pc', 'Wake PC'], ['shutdown-pc', 'Shut down PC'],
+];
+const armed = {};
+
+function renderControls() {
+  const on = D.maintenance_mode;
+  const left = on && D.maintenance_until ? Math.max(0, Math.round(D.maintenance_until - Date.now() / 1000)) : 0;
+  mount('#maint',
+    h('p', {}, on ? h('span', { class: 'warn' }, 'ACTIVE') : h('span', { class: 'muted' }, 'Inactive'),
+      on ? ' · ' + (D.maintenance_forced ? 'forced · ' : '') + 'expires in ' + dur(left) : ''),
+    h('div', { class: 'toolbar' },
+      on ? h('button', { onclick: () => maint('DELETE', '/maintenance') }, 'Clear')
+         : [h('button', { onclick: () => maint('POST', '/maintenance') }, 'Enable (10 min)'),
+            h('button', { onclick: () => maint('POST', '/maintenance?force=1') }, 'Force enable')]));
+  const busy = D.last_action && D.last_action.running;
+  $('#action-note').textContent = 'Actions here run for real against the TravelNet Pi (actions mode: ' + (D.action_mode || '?') +
+    '). Click twice to confirm. Only one action runs at a time.';
+  mount('#actions', ACTIONS.map(([key, label]) => {
+    const b = h('button', { 'data-action': key }, armed[key] ? 'Confirm? ' + label : label);
+    b.disabled = !!busy && !armed[key];
+    if (armed[key]) b.classList.add('armed');
+    b.addEventListener('click', () => triggerAction(key));
+    return b;
+  }));
+}
+
+function maint(method, url) { api(url, { method }, true).then(refresh).catch(() => {}); }
+
+function triggerAction(key) {
+  if (armed[key]) {
+    clearTimeout(armed[key]); delete armed[key];
+    api('/action/' + key + '?confirm=yes', { method: 'POST' }, true).then(() => setTimeout(refresh, 600)).catch(() => {});
+  } else {
+    armed[key] = setTimeout(() => { delete armed[key]; if (D) renderControls(); }, 5000);
+  }
+  if (D) renderControls();
+}
+
+// ---------- logs ----------------------------------------------------------------------------------------------------
+let logLines = [];
+function renderLogs() {
+  const level = $('#log-level').value, find = $('#log-find').value.toLowerCase();
+  const pre = $('#log-pre');
+  const rows = logLines.filter((l) => (level === 'all' || (level === 'error' ? /ERROR|CRITICAL/.test(l) : /WARNING|ERROR|CRITICAL/.test(l)))
+    && (!find || l.toLowerCase().includes(find)));
+  pre.replaceChildren(...(rows.length ? rows.map((l) => h('div', { class: /ERROR|CRITICAL/.test(l) ? 'le' : /WARNING/.test(l) ? 'lw' : '' }, l))
+    : [h('span', { class: 'muted' }, logLines.length ? 'No lines match.' : 'No log lines yet. Press Refresh and enter the control token to read the log.')]));
+  pre.scrollTop = pre.scrollHeight;
+}
+function fetchLogs(interactive) {
+  return api('/logs?n=' + $('#log-n').value, {}, interactive)
+    .then((r) => r.json()).then((d) => { logLines = d.lines || []; renderLogs(); }).catch(() => {});
+}
+let logTimer = null;
+function logAuto() {
+  clearInterval(logTimer);
+  if ($('#log-auto').checked) logTimer = setInterval(() => { if (!document.hidden) fetchLogs(false); }, 10000);
+}
+
+// ---------- tabs + boot ---------------------------------------------------------------------------------------------
+const TABS = ['overview', 'incidents', 'recovery', 'controls', 'logs'];
+function showTab() {
+  const t = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
+  TABS.forEach((n) => { $('#tab-' + n).hidden = n !== t; });
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+  if (t === 'logs') fetchLogs(false);
+}
+document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => { location.hash = b.dataset.tab; }));
+window.addEventListener('hashchange', showTab);
+$('#log-refresh').addEventListener('click', () => fetchLogs(true));
+['log-n'].forEach((id) => $('#' + id).addEventListener('change', () => fetchLogs(true)));
+['log-level', 'log-find'].forEach((id) => $('#' + id).addEventListener('input', renderLogs));
+$('#log-auto').addEventListener('change', logAuto);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+
+showTab();
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 10000);

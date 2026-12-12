@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Watchdog</title>
+<link rel="stylesheet" href="/web/app.css">
+</head>
+<body>
+<header class="top">
+  <h1>Watchdog</h1>
+  <div id="badges" class="badges"></div>
+</header>
+
+<section id="banner" class="banner muted-banner" aria-live="polite">Loading…</section>
+
+<nav class="tabs" id="tabs" role="tablist">
+  <button data-tab="overview" role="tab">Overview</button>
+  <button data-tab="incidents" role="tab">Incidents</button>
+  <button data-tab="recovery" role="tab">Recovery</button>
+  <button data-tab="controls" role="tab">Controls</button>
+  <button data-tab="logs" role="tab">Logs</button>
+</nav>
+
+<main>
+  <div id="tab-overview" class="tab" hidden>
+    <div class="card"><h2>Checks</h2><div id="checks" class="grid"></div></div>
+    <div class="card"><h2>TravelNet host</h2><div id="host"></div></div>
+    <div class="card"><h2>Data freshness</h2><div id="data"></div></div>
+    <div class="card"><h2>Certificates</h2><div id="certs"></div></div>
+  </div>
+
+  <div id="tab-incidents" class="tab" hidden>
+    <div id="incident-open"></div>
+    <div class="card"><h2>Recent incidents</h2><div id="incident-list"></div></div>
+  </div>
+
+  <div id="tab-recovery" class="tab" hidden>
+    <div class="card"><h2>Host monitor cross-check</h2><div id="xcheck"></div></div>
+    <div class="card"><h2>Container recovery</h2><div id="containers"></div></div>
+    <div class="card"><h2>Approve from phone</h2><div id="approvals"></div></div>
+    <div class="card"><h2>Last manual action</h2><div id="last-action"></div></div>
+  </div>
+
+  <div id="tab-controls" class="tab" hidden>
+    <div class="card"><h2>Maintenance mode</h2><div id="maint"></div></div>
+    <div class="card">
+      <h2>Actions</h2>
+      <p class="note" id="action-note"></p>
+      <div id="actions" class="grid actions"></div>
+    </div>
+  </div>
+
+  <div id="tab-logs" class="tab" hidden>
+    <div class="card">
+      <h2>Watchdog log</h2>
+      <div class="toolbar">
+        <label>Lines <select id="log-n"><option>50</option><option selected>100</option><option>200</option><option>500</option></select></label>
+        <label>Level <select id="log-level"><option value="all">all</option><option value="warn">warnings and errors</option><option value="error">errors only</option></select></label>
+        <input id="log-find" type="search" placeholder="Filter text" aria-label="Filter log text">
+        <label class="inline"><input type="checkbox" id="log-auto"> Auto-refresh</label>
+        <button id="log-refresh">Refresh</button>
+      </div>
+      <pre id="log-pre" class="log"></pre>
+    </div>
+  </div>
+</main>
+
+<footer class="foot" id="foot"></footer>
+<script src="/web/app.js"></script>
+</body>
+</html>
