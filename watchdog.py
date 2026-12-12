@@ -113,9 +113,10 @@ from config import (
     HOST_FRESH_SECONDS,
     CONTAINER_RECOVERY, CONTAINER_RECOVERY_NAMES, CONTAINER_GRACE_SECONDS, CONTAINER_COOLDOWN_SECONDS,
     CONTAINER_RESTART_BUDGET, CONTAINER_BUDGET_WINDOW_SECONDS, APPROVALS, APPROVAL_TTL_SECONDS, APPROVAL_BASE_URL,
-    WATCHDOG_ADMIN_TOKEN,
+    WATCHDOG_ADMIN_TOKEN, COORDINATOR,
 )
 import approvals
+import coordinator
 import container_recovery
 import healthcheck
 import ladder
@@ -234,6 +235,30 @@ def _note_shadow(legacy: "ladder.Decision", v2: "ladder.Decision", seen: set, pu
     push("🕶️ Watchdog (shadow)", f"New ladder would {what}; legacy ladder does {legacy.action}. No change made.")
 
 
+_LADDER_TO_COORD = {ladder.RESTART_API: coordinator.RESTART_API, ladder.RESTART_STACK: coordinator.RESTART_STACK,
+                    ladder.RESTART: coordinator.RESTART_STACK, ladder.REBOOT: coordinator.REBOOT,
+                    ladder.POWER_CYCLE: coordinator.POWER_CYCLE}
+_COORD_TO_LADDER = {coordinator.RESTART_API: ladder.RESTART_API, coordinator.RESTART_STACK: ladder.RESTART_STACK,
+                    coordinator.REBOOT: ladder.REBOOT, coordinator.POWER_CYCLE: ladder.POWER_CYCLE}
+
+
+def _coord_gate(actor, action, target, now, mode=None, coord=None) -> bool:
+    """Ask the coordinator whether this automatic action should go ahead. Never raises: if the coordinator itself fails,
+    the action proceeds exactly as it would have without it."""
+    try:
+        return (coord or coordinator.COORD).gate(actor, action, target, now, COORDINATOR if mode is None else mode, log.info)
+    except Exception as e:
+        log.warning(f"Coordinator error: {type(e).__name__}: {e}")
+        return True
+
+
+def _coord_record(actor, action, target, ok, now, coord=None) -> None:
+    try:
+        (coord or coordinator.COORD).record(actor, action, target, ok, now)
+    except Exception as e:
+        log.warning(f"Coordinator error: {type(e).__name__}: {e}")
+
+
 def _propose(action, target, reason, now, push, push_actions, store=None, mode=None, base_url=None):
     """Ask the person to approve one action. Shadow (the default) only describes it, with no button; live adds a button
     whose one-time link makes the phone POST to this Watchdog. Returns the proposal, or None if nothing new was proposed."""
@@ -259,6 +284,10 @@ def _announce(p, store, push, push_actions, mode, base_url) -> None:
     log.info(f"Approval proposed: {p.label()} (id {p.id})")
 
 
+_APPROVAL_TO_COORD = {approvals.RESTART_CONTAINER: coordinator.RESTART_CONTAINER, approvals.RESTART_STACK: coordinator.RESTART_STACK,
+                      approvals.REBOOT_GRACEFUL: coordinator.REBOOT}
+
+
 def _approvals_step(now, push, store=None, mode=None, fns=None, container_names=None, push_actions=None, base_url=None) -> str | None:
     """Run what the person approved since the last cycle. Never raises. Returns the action label if something ran."""
     store = store or approvals.STORE
@@ -281,6 +310,8 @@ def _approvals_step(now, push, store=None, mode=None, fns=None, container_names=
         fn = fns[p.action]
         ok, detail = fn(p.target) if p.action == approvals.RESTART_CONTAINER else fn()
         log.info(f"Approved action {p.action} {p.target}: {ok} — {detail}")
+        if p.action in _APPROVAL_TO_COORD:
+            _coord_record("approved", _APPROVAL_TO_COORD[p.action], p.target, ok, now)
         push("✅ Watchdog" if ok else "⚠️ Watchdog", f"{p.label()}: {'done' if ok else 'failed'} — {detail[-120:]}")
         ran = f"approved:{p.action}"
     return ran
@@ -313,9 +344,12 @@ def _container_recovery_step(cr, observer, now, healthy, maintenance, seen: set,
                 log.info(f"SHADOW: would restart container {v.container} ({v.why}).")
                 push("🕶️ Watchdog (shadow)", f"Would restart container {v.container} ({v.why}). No change made.")
             continue
+        if not _coord_gate("container", coordinator.RESTART_CONTAINER, v.container, now):
+            continue                                   # try again next cycle: the budget is not spent
         push("🔄 Watchdog", f"Restarting container {v.container} ({v.why}).")
         ok, detail = (restart or gate_restart_container)(v.container)
         log.info(f"Container restart {v.container}: {ok} — {detail}")
+        _coord_record("container", coordinator.RESTART_CONTAINER, v.container, ok, now)
         cr.record(v.container, now)
         if not ok:
             push("⚠️ Watchdog", f"Restarting {v.container} failed: {detail[-120:]}")
@@ -367,6 +401,7 @@ def run():
     cont_rec.load(saved.get("container_recovery"), time.time())
     cont_shadow_seen: set = set()
     approvals.configure(WATCHDOG_ADMIN_TOKEN, APPROVAL_TTL_SECONDS)
+    coordinator.reset()
     incident_log = IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, close_after=RECOVERY_THRESHOLD)
     incident_log.load()
     last_saved: dict = {}
@@ -386,6 +421,7 @@ def run():
             notify("🔌 Watchdog", f"{notify_text} (automatic power cycle {power_cycles} of {MAX_AUTO_POWER_CYCLES})")
             ok, detail = shelly_power_cycle()
             log.info(f"Power cycle {power_cycles}/{MAX_AUTO_POWER_CYCLES}: {ok} — {detail}")
+            _coord_record("ladder", coordinator.POWER_CYCLE, "", ok, now_)
             last_power_cycle_at = now_
             last_recovery_at = now_
             return
@@ -607,6 +643,8 @@ def run():
                                  "so no automatic power cycle will run", now, notify, notify_with_actions)
                     except Exception as e:
                         log.warning(f"Approval proposal error: {type(e).__name__}: {e}")
+                if decision.action != ladder.NONE and not _coord_gate("ladder", _LADDER_TO_COORD.get(decision.action, coordinator.RESTART_STACK), "", now):
+                    decision = ladder.Decision()      # someone else just acted or is acting: wait, do not spend this rung
                 if decision.action == ladder.POWER_CYCLE:
                     _auto_power_cycle(decision.pico, decision.notify)
                     last_action = decision.action
@@ -626,9 +664,23 @@ def run():
                     else:
                         ok, detail = ssh_restart_docker()
                         log.info(f"Docker restart: {ok} — {detail}")
+                    _coord_record("ladder", _LADDER_TO_COORD.get(decision.action, coordinator.RESTART_STACK), "", ok, now)
                     last_recovery_at = now
                     last_action = decision.action
                     cycle_action = decision.action
+
+        # --- Actions the ladder did not take (the owner's buttons, the phone) start its cooldown too ---
+        try:
+            for e in coordinator.COORD.take_foreign():
+                rung = _COORD_TO_LADDER.get(e.action)
+                if rung and e.finished and e.finished > last_recovery_at:
+                    if COORDINATOR == "live":
+                        last_recovery_at, last_action = e.finished, rung
+                        log.info(f"Coordinator: the ladder's cooldown now starts from {e.actor}'s {e.action}")
+                    else:
+                        log.info(f"SHADOW: the ladder's cooldown would start from {e.actor}'s {e.action}")
+        except Exception as e:
+            log.warning(f"Coordinator error: {type(e).__name__}: {e}")
 
         # --- Host observer: readiness, flapping, self-health, reminders (alert-only; must never break the loop) ---
         try:
@@ -725,6 +777,7 @@ def run():
             host=observer.host,
             data=observer.data,
             xcheck=getattr(observer, "xcheck", None),
+            coordinator=coordinator.COORD.view(now, COORDINATOR),
             approvals={"mode": APPROVALS if APPROVAL_BASE_URL else "shadow", "pending": approvals.STORE.status(now)},
             container_recovery={"mode": "live" if (ACTION_MODE == "live" and CONTAINER_RECOVERY == "live") else "shadow", **cont_rec.last},
             incidents=incident_log.status(),

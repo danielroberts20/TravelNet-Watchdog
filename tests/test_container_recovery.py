@@ -371,3 +371,66 @@ def test_a_test_route_proposal_in_shadow_is_described_not_buttoned(wd):
     s.propose("selftest", "", "end-to-end test", T)
     wd._approvals_step(T + 1, lambda t_, b: pushes.append(b), store=s, mode="shadow", push_actions=lambda *a: buttons.append(a), base_url="http://x:1")
     assert buttons == [] and any("Would ask you to approve" in b for b in pushes)
+
+
+# ---------------- the coordinator in the loop ----------------
+
+def _cycle_of(wd):
+    return round((wd.time.time() - 1_800_000_000.0) / 60)
+
+
+def test_loop_container_restart_waits_for_a_reboot_someone_else_just_did_in_live_only(wd, tmp_path):
+    import coordinator
+    _, base, _ = loop(wd, tmp_path / "a", 80, trevor_down_from(6), live=True, extra={"COORDINATOR": "live"})
+    first = base[0][0]
+
+    def run(mode, sub):
+        def api():
+            if _cycle_of(wd) == first - 1:                                  # the owner reboots the Pi one cycle before the restart
+                coordinator.COORD.record("manual", coordinator.REBOOT, "", True, wd.time.time())
+            return True, "ok"
+        (tmp_path / sub).mkdir()
+        return loop(wd, tmp_path / sub, 80, trevor_down_from(6), live=True, extra={"COORDINATOR": mode, "check_api": api})
+    _, shadow, st_shadow = run("shadow", "b")
+    _, live, st_live = run("live", "c")
+    assert shadow[0][0] == first                                              # shadow: nothing changes
+    assert live[0][0] >= first - 1 + 5                                        # live: it waited out the 5 min settle
+    assert st_shadow["coordinator"]["counts"]["would_defer"] >= 1 and st_shadow["coordinator"]["counts"]["deferred"] == 0
+    assert st_live["coordinator"]["counts"]["deferred"] >= 1 and st_live["coordinator"]["mode"] == "live"
+
+
+def test_loop_ladder_waits_for_the_owners_restart_in_live_only(wd, tmp_path):
+    import coordinator
+
+    def run(mode, sub):
+        api_calls, stack_calls, marked = [], [], []
+
+        def api():
+            n = _cycle_of(wd)
+            if n == 8 and not marked:                                          # the owner restarts the stack just before the ladder would
+                marked.append(n)
+                coordinator.COORD.record("manual", coordinator.RESTART_STACK, "", True, wd.time.time())
+            return (n < 5), "stub"
+        (tmp_path / sub).mkdir()
+        loop(wd, tmp_path / sub, 30, lambda c: ALL, live=True,
+             extra={"COORDINATOR": mode, "check_api": api,
+                    "gate_restart_api": lambda: (api_calls.append(_cycle_of(wd)) or (True, "stub")),
+                    "gate_restart_stack": lambda: (stack_calls.append(_cycle_of(wd)) or (True, "stub"))})
+        return api_calls, stack_calls
+    s_api, s_stack = run("shadow", "s")
+    l_api, l_stack = run("live", "l")
+    assert s_api and s_api[0] <= 9                                             # shadow: the ladder acts when it always did
+    assert l_api == []                                                         # live: nothing runs for 3 min after the owner's restart, and by
+    assert l_stack and l_stack[0] >= 8 + 3                                     # then its failure count is already at the next rung
+    assert s_stack                                                             # (shadow still reaches the same stack rung)
+
+
+def test_the_coordinator_failing_never_stops_an_action(wd):
+    class Broken:
+        def gate(self, *a, **k):
+            raise RuntimeError("boom")
+
+        def record(self, *a, **k):
+            raise RuntimeError("boom")
+    assert wd._coord_gate("ladder", "restart_stack", "", 1.0, mode="live", coord=Broken()) is True
+    wd._coord_record("ladder", "restart_stack", "", True, 1.0, coord=Broken())        # must not raise
