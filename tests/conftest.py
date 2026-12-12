@@ -35,6 +35,7 @@ _FORCED = {
     "WATCHDOG_INCIDENT_OPEN": os.path.join(_SANDBOX, "incident_open.json"),
     "WATCHDOG_HISTORY": os.path.join(_SANDBOX, "history.jsonl"),
     "WATCHDOG_ACTION_LOG": os.path.join(_SANDBOX, "actions.jsonl"),
+    "ADMIN_TAILSCALE_LOGIN": "",
     "CERT_PATH": os.path.join(_SANDBOX, "cert.crt"),
 }
 os.environ.update(_FORCED)

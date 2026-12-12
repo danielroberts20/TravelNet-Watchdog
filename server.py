@@ -15,7 +15,7 @@ from logtools import tail_bytes, tail_lines
 import actions as _actions
 import recovery_state
 from notify import notify as _notify
-from config import CONTROL_BIND_HOST, INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
+from config import ADMIN_TAILSCALE_LOGIN, CONTROL_BIND_HOST, INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
 import actionlog
 import adminview
 import history
@@ -261,9 +261,32 @@ class Handler(BaseHTTPRequestHandler):
     # later connection behind it until the OS backlog fills and everyone times out.
     timeout = 10
 
+    def _peer_ip(self) -> str:
+        return self.client_address[0]
+
+    def _tailnet_login(self) -> str | None:
+        """The Tailscale login that may use the protected routes without the token, or None.
+        Only when `ADMIN_TAILSCALE_LOGIN` is set, the connection comes from this Pi itself (Tailscale Serve proxies to
+        127.0.0.1, and sets `Tailscale-User-Login` itself) and the header names exactly that login. A request that reaches
+        the port directly, from the LAN or the tailnet, has another peer address, so a forged header there is ignored."""
+        want = ADMIN_TAILSCALE_LOGIN
+        given = self.headers.get("Tailscale-User-Login", "")
+        if (want and given and self._peer_ip() in ("127.0.0.1", "::1")
+                and hmac.compare_digest(given.lower().encode("utf-8"), want.lower().encode("utf-8"))):
+            return given
+        return None
+
+    def _audit(self, **fields) -> None:
+        """One audit-trail entry with the caller: their address and how they were let in (token or Tailscale login)."""
+        actionlog.LOG.record({"t": time.time(), "ip": self._peer_ip(), "via": getattr(self, "_auth_via", None), **fields})
+
     def _require_token(self) -> bool:
-        """True if the request carries the control token. Otherwise sends 401 (or 503 when no token is configured:
-        the protected routes are refused, never left open) and returns False."""
+        """True if the request carries the control token (or is the allowed Tailscale login through Serve). Otherwise
+        sends 401 (or 503 when no token is configured: the protected routes are refused, never left open) and returns False."""
+        login = self._tailnet_login()
+        if login:
+            self._auth_via = "tailscale:" + login
+            return True
         expected = WATCHDOG_ADMIN_TOKEN
         if not expected:
             self._json_response(503, {"error": "Control token is not configured on the Watchdog"})
@@ -273,6 +296,7 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
             self._json_response(401, {"error": "Unauthorised"})
             return False
+        self._auth_via = "token"
         return True
 
     def _json_response(self, code: int, data: dict):
@@ -291,6 +315,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/" or path.startswith("/web/"):
             self._serve_web("index.html" if path == "/" else path[len("/web/"):])
+
+        elif path == "/whoami":
+            login = self._tailnet_login()
+            self._json_response(200, {"tailscale": bool(login), "login": login})
 
         elif path == "/compute/last-wol":
             self._json_response(200, {"timestamp": get_last_wol()})
@@ -333,8 +361,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _refuse(self, name: str, code: int, body: dict, why: str):
         """A refused manual action: it is told to the caller and kept in the audit trail."""
-        actionlog.LOG.record({"t": time.time(), "event": "action", "name": name, "status": "refused",
-                              "ip": self.client_address[0], "detail": why})
+        self._audit(event="action", name=name, status="refused", detail=why)
         self._json_response(code, body)
 
     def _get_detail(self, path, query):
@@ -468,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/maintenance":
             forced = query.get("force") == ["1"]
             set_maintenance_mode(forced=forced)
-            actionlog.LOG.record({"t": time.time(), "event": "maintenance", "status": "forced" if forced else "on", "ip": self.client_address[0]})
+            self._audit(event="maintenance", status="forced" if forced else "on")
             self._json_response(200, {
                 "status": "ok",
                 "maintenance_seconds": MAINTENANCE_MAX_SECONDS,
@@ -500,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._refuse(name, 429, {"error": f"{name} was requested recently", "retry_after_seconds": int(wait) + 1}, f"cooling down for {int(wait) + 1} s")
                     return
                 _last_started[name] = time.time()
-            actionlog.LOG.record({"t": time.time(), "event": "action", "name": name, "status": "started", "ip": self.client_address[0]})
+            self._audit(event="action", name=name, status="started")
             t = threading.Thread(target=_run_action, args=(name, fn), daemon=True)
             t.start()
             self._json_response(200, {"status": "started", "action": name})
@@ -514,7 +541,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_token():
                 return
             clear_maintenance_mode()
-            actionlog.LOG.record({"t": time.time(), "event": "maintenance", "status": "off", "ip": self.client_address[0]})
+            self._audit(event="maintenance", status="off")
             self._json_response(200, {"status": "ok", "cleared": True})
         else:
             self.send_response(404)
