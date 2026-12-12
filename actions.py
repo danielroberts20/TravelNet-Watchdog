@@ -163,6 +163,11 @@ def gate_reboot() -> tuple[bool, str]:
     return _gate("reboot-graceful", 90)
 
 
+def gate_ping() -> tuple[bool, str]:
+    """The gate's harmless `ping`: the end-to-end self-test of approve-from-phone runs this."""
+    return _gate("ping", 30)
+
+
 def gate_restart_container(name: str) -> tuple[bool, str]:
     """`docker restart <name>` through the gate (the gate allow-lists the names and takes its lock)."""
     return _gate(f"restart-container {name}", 150)

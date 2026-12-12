@@ -130,6 +130,14 @@ XCHECK_MARGIN_SECONDS = int(os.getenv("XCHECK_MARGIN_SECONDS", "120"))
 XCHECK_CONFIRM_PROBES = int(os.getenv("XCHECK_CONFIRM_PROBES", "2"))
 # Per-container recovery (container_recovery.py). Its OWN switch: "shadow" (default) only logs and pushes what it would
 # do, even when ACTION_MODE is "live". It acts only when BOTH are "live".
+# Approve-from-phone (approvals.py). "shadow" (default): proposals are only described in a push, with no button, and the
+# /approve route refuses. "live": the push carries an Approve button whose link works once, for APPROVAL_TTL_SECONDS.
+# APPROVAL_BASE_URL is where the PHONE reaches this Watchdog (its tailnet address and port, for example
+# http://<watchdog tailnet name>:9001). Empty means no buttons are ever sent.
+APPROVALS = "live" if os.getenv("APPROVALS", "shadow").strip().lower() == "live" else "shadow"
+APPROVAL_TTL_SECONDS = int(os.getenv("APPROVAL_TTL_SECONDS", "1800"))
+APPROVAL_BASE_URL = os.getenv("APPROVAL_BASE_URL", "").strip().rstrip("/")
+CONTROL_BIND_HOST = os.getenv("CONTROL_BIND_HOST", "0.0.0.0")      # the control server's listen address
 CONTAINER_RECOVERY = "live" if os.getenv("CONTAINER_RECOVERY", "shadow").strip().lower() == "live" else "shadow"
 CONTAINER_RECOVERY_NAMES = [c.strip() for c in os.getenv(
     "CONTAINER_RECOVERY_NAMES", "server-prefect-worker-1,trevor,constellation").split(",") if c.strip()]

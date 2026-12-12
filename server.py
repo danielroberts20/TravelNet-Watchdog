@@ -15,7 +15,8 @@ from logtools import tail_bytes, tail_lines
 import actions as _actions
 import recovery_state
 from notify import notify as _notify
-from config import MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
+from config import CONTROL_BIND_HOST, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
+import approvals
 
 logger = logging.getLogger(__name__)
 
@@ -688,6 +689,24 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
 
+        if path.startswith("/approve/"):
+            # Authorised by the proposal's own one-time signature, not by the admin token (which never goes on the phone).
+            from config import APPROVALS
+            if APPROVALS != "live":
+                self._json_response(503, {"error": "approvals are in shadow mode"})
+                return
+            sig = (query.get("sig") or [""])[0]
+            code, msg = approvals.STORE.approve(path[len("/approve/"):], sig, time.time())
+            self._json_response(code, {"status": "approved" if code == 200 else "refused", "message": msg})
+            return
+
+        if path == "/approvals/test":
+            if not self._require_token():
+                return
+            p = approvals.STORE.propose(approvals.SELFTEST, "", "end-to-end test of approve-from-phone", time.time())
+            self._json_response(200 if p else 409, {"status": "proposed" if p else "not proposed (disabled, or one is already open)"})
+            return
+
         if path == "/maintenance" or path.startswith("/action/"):
             if not self._require_token():
                 return
@@ -771,7 +790,7 @@ def start_server():
     load_maintenance()
     if not WATCHDOG_ADMIN_TOKEN:
         logger.warning("WATCHDOG_ADMIN_TOKEN is not set: the control and log routes on port %d will refuse every request", PORT)
-    server = BoundedThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = BoundedThreadingHTTPServer((CONTROL_BIND_HOST, PORT), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
