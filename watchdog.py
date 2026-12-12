@@ -90,7 +90,7 @@ from config import (
     CHECK_INTERVAL_SECONDS,
     RECOVERY_COOLDOWN_SECONDS,
     RECOVERY_THRESHOLD,
-    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH,
+    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, HISTORY_PATH,
     TRAVELNET_HEARTBEAT_URL,
     TRAVELNET_LAN_HOST,
     WATCHDOG_TOKEN,
@@ -124,6 +124,7 @@ import recovery_state
 from observer import Observer
 from alerting import Issue
 from incidents import IncidentLog
+import history
 from server import (
     start_server,
     is_maintenance_mode,
@@ -404,6 +405,7 @@ def run():
     coordinator.reset()
     incident_log = IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, close_after=RECOVERY_THRESHOLD)
     incident_log.load()
+    history.configure(HISTORY_PATH).load(time.time())
     last_saved: dict = {}
     cycle_count = 0
     if consecutive_failures or power_cycles:
@@ -720,6 +722,12 @@ def run():
                 manual=last_manual_action(), mono=time.monotonic() if hasattr(time, "monotonic") else None)
         except Exception as e:
             log.warning(f"Incident history error: {type(e).__name__}: {e}")
+
+        # --- Check history for the admin page (observe only; never raises) ---
+        history.HISTORY.observe(
+            time.time(), {"internet": internet_ok, "lan": lan_ok, "tailscale": tailscale_ok, "api": api_ok,
+                          "shelly": shelly_ok, "cloudflare": cloudflare_ok, "prefect": prefect_healthy,
+                          "ssh_tailscale": ssh_tailscale_ok, "ssh_lan": ssh_lan_ok}, observer.host)
 
         # --- Log mirror ---
         cycle_count += 1

@@ -39,17 +39,61 @@ const empty = (text) => h('p', { class: 'empty' }, text);
 function token() { return sessionStorage.getItem('wdToken') || ''; }
 function api(url, opts, interactive) {
   opts = opts || {};
-  let t = token();
-  if (!t && interactive) {
-    try { t = (window.prompt('Control token') || '').trim(); } catch (e) { t = ''; }
-    if (t) sessionStorage.setItem('wdToken', t);
-  }
-  if (!t) return Promise.reject(new Error('no token'));
+  const t = token();
+  if (!t) { if (interactive) showUnlock(); return Promise.reject(new Error('no token')); }
   opts.headers = Object.assign({}, opts.headers, { Authorization: 'Bearer ' + t });
   return fetch(url, opts).then((r) => {
-    if (r.status === 401) sessionStorage.removeItem('wdToken');
+    if (r.status === 401) { sessionStorage.removeItem('wdToken'); renderAuth(); }
     return r;
   });
+}
+
+// Detail the page can only read with the token: history, the full incident list, the Watchdog Pi's health, settings.
+const X = { history: null, incidents: null, self: null, settings: null };
+function detail(url) {
+  return api(url, {}, false).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+}
+function renderAuth() {
+  mount('#auth', token()
+    ? [h('span', { class: 'ok' }, 'unlocked'), h('button', { onclick: lock }, 'Lock')]
+    : [h('span', {}, 'read-only'), h('button', { onclick: showUnlock }, 'Unlock')]);
+}
+function showUnlock() { $('#unlock').hidden = false; $('#unlock-msg').textContent = ''; $('#unlock-token').focus(); }
+function lock() {
+  sessionStorage.removeItem('wdToken');
+  Object.keys(X).forEach((k) => { X[k] = null; });
+  logLines = [];
+  renderAuth(); if (D) render(); showTab();
+}
+function unlockSubmit(e) {
+  e.preventDefault();
+  const t = $('#unlock-token').value.trim();
+  if (!t) return;
+  fetch('/self', { headers: { Authorization: 'Bearer ' + t } }).then((r) => {
+    if (r.status !== 200) { $('#unlock-msg').textContent = r.status === 401 ? 'That token was refused.' : 'Could not unlock (HTTP ' + r.status + ').'; return; }
+    sessionStorage.setItem('wdToken', t);
+    $('#unlock-token').value = ''; $('#unlock').hidden = true;
+    renderAuth(); loadDetails();
+  }).catch(() => { $('#unlock-msg').textContent = 'Could not reach the Watchdog.'; });
+}
+const currentTab = () => (TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview');
+function loadHistory() {
+  if (!token()) return Promise.resolve();
+  return detail('/history?hours=' + $('#hist-hours').value).then((j) => { X.history = j; if (D) { renderChecks(); renderTrend(); } });
+}
+function loadIncidents() {
+  if (!token()) return Promise.resolve();
+  return detail('/incidents?n=300').then((j) => { X.incidents = j && j.incidents; if (D) renderIncidents(); });
+}
+function loadSystem() {
+  if (!token()) return Promise.resolve();
+  return Promise.all([detail('/self'), detail('/settings')]).then(([a, b]) => { X.self = a; X.settings = b && b.settings; if (D) renderSystem(); });
+}
+function loadDetails() {
+  const t = currentTab();
+  loadHistory();
+  if (t === 'incidents') loadIncidents();
+  if (t === 'system') loadSystem();
 }
 
 // ---------- state + polling -----------------------------------------------------------------------------------------
@@ -128,18 +172,43 @@ function render() {
     D.container_recovery && badge('container recovery: ' + D.container_recovery.mode, modeCls(D.container_recovery.mode)));
   mount('#foot', 'Refreshes every 10 s while this tab is visible · last update ' + new Date(fetchedAt).toLocaleTimeString() +
     (lastError ? ' · last attempt failed: ' + lastError : ''));
-  renderChecks(); renderHost(); renderData(); renderCerts();
-  renderIncidents(); renderRecovery(); renderControls();
+  renderChecks(); renderHost(); renderTrend(); renderData(); renderCerts();
+  renderIncidents(); renderRecovery(); renderControls(); renderSystem();
 }
 
 // ---------- render: overview ----------------------------------------------------------------------------------------
+// One 15-bar-per-hour-style strip per check, rebuilt from the recorded changes: red if it failed at any point in the bin.
+function timeline(hs, key, bins) {
+  const ev = hs.events.filter((e) => e.s === key && typeof e.ok === 'boolean').sort((x, y) => x.t - y.t);
+  const start = hs.start, end = hs.now, w = (end - start) / bins;
+  const stateAt = (t) => { let st; for (const e of ev) { if (e.t <= t) st = e.ok; else break; } return st; };
+  const cells = [];
+  for (let i = 0; i < bins; i++) {
+    const b0 = start + i * w, b1 = b0 + w;
+    let known = stateAt(b0) !== undefined, fail = stateAt(b0) === false;
+    for (const e of ev) if (e.t > b0 && e.t <= b1) { known = true; if (!e.ok) fail = true; }
+    cells.push(!known ? 'none' : fail ? 'fail' : 'ok');
+  }
+  let cur, t = start, failS = 0, knownS = 0;
+  const close = (to) => { if (cur !== undefined) { knownS += to - t; if (cur === false) failS += to - t; } };
+  for (const e of ev) { if (e.t < start) { cur = e.ok; continue; } close(e.t); t = e.t; cur = e.ok; }
+  close(end);
+  return { cells, up: knownS > 0 ? 100 * (1 - failS / knownS) : null, binS: w };
+}
+const winLabel = (hours) => (hours >= 48 ? Math.round(hours / 24) + ' d' : hours + ' h');
+
 function renderChecks() {
+  const hs = X.history, BINS = 96;
+  $('#hist-note').textContent = hs ? '' : token() ? 'Loading history…' : 'Unlock to see history and uptime.';
   mount('#checks', CHECK_LABELS.map(([k, label]) => {
     const c = (D.checks && D.checks[k]) || { ok: D[k + '_ok'], detail: D[k + '_detail'] };
     const cls = c.ok === true ? 'ok' : c.ok === false ? 'fail' : '';
+    const tl = hs ? timeline(hs, k, BINS) : null;
     return h('div', { class: 'tile ' + cls },
       h('div', { class: 'name' }, (c.ok === true ? '✓ ' : c.ok === false ? '✗ ' : '? ') + label),
-      c.detail ? h('div', { class: 'det' }, c.detail) : null);
+      c.detail ? h('div', { class: 'det' }, c.detail) : null,
+      tl ? h('div', { class: 'strip', title: 'Each bar is ' + dur(tl.binS) + '. Red means it failed at some point in that time.' }, tl.cells.map((x) => h('i', { class: x }))) : null,
+      tl ? h('div', { class: 'up' }, (tl.up == null ? 'no history' : tl.up.toFixed(tl.up >= 99.95 ? 0 : 1) + '% up') + ' · ' + winLabel(hs.hours)) : null);
   }));
 }
 
@@ -158,6 +227,22 @@ function renderHost() {
       x.storage_trouble && chip('storage trouble', 'fail'), x.overloaded && chip('overloaded', 'fail'),
       (x.crashed_checks || []).map((c) => chip('monitor check crashed: ' + c, 'warn'))) : null,
     (x.alert_keys || []).length ? h('div', {}, h('span', { class: 'muted' }, 'Host monitor alerts: '), x.alert_keys.map((k) => chip(k, 'warn'))) : null);
+}
+
+function renderTrend() {
+  const sr = X.history && X.history.series;
+  if (!sr || sr.t.length < 2) return mount('#trend');
+  const NS = 'http://www.w3.org/2000/svg', t0 = sr.t[0], span = sr.t[sr.t.length - 1] - t0 || 1;
+  const line = (vals, cls) => {
+    const pts = vals.map((v, i) => (v == null ? null : ((sr.t[i] - t0) / span * 300).toFixed(1) + ',' + (39 - Math.min(v, 100) / 100 * 38).toFixed(1))).filter(Boolean);
+    const el = document.createElementNS(NS, 'polyline');
+    el.setAttribute('points', pts.join(' ')); el.setAttribute('class', cls);
+    return el;
+  };
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 300 40'); svg.setAttribute('preserveAspectRatio', 'none'); svg.setAttribute('class', 'spark');
+  svg.append(line(sr.load_pct, 'l'), line(sr.mem_pct, 'm'));
+  mount('#trend', h('div', { class: 'legend' }, h('b', { class: 'l' }), 'CPU load', h('b', { class: 'm' }), 'memory', ' · last ' + dur(span) + ', kept in memory only'), svg);
 }
 
 function renderData() {
@@ -194,8 +279,26 @@ function incidentCard(i, open) {
 function renderIncidents() {
   const inc = D.incidents || {};
   mount('#incident-open', inc.open ? h('div', { class: 'card' }, h('h2', {}, 'Open incident'), incidentCard(inc.open, true)) : null);
-  const recent = inc.recent || [];
-  mount('#incident-list', recent.length ? recent.map((i) => incidentCard(i, false)) : empty('No incidents recorded.'));
+  const list = X.incidents || inc.recent || [];
+  const sel = $('#incident-filter');
+  const signals = [...new Set(list.flatMap((i) => i.signals || []))].sort();
+  if (signals.join() !== [...sel.options].slice(1).map((o) => o.value).join()) {
+    const keep = sel.value;
+    sel.replaceChildren(h('option', { value: '' }, 'all signals'), ...signals.map((n) => h('option', { value: n }, n)));
+    sel.value = signals.includes(keep) ? keep : '';
+  }
+  $('#incident-note').textContent = X.incidents ? list.length + ' recorded, newest first' : token() ? 'Loading…' : 'Showing the latest ' + list.length + '. Unlock to see them all.';
+  const shown = sel.value ? list.filter((i) => (i.signals || []).includes(sel.value)) : list;
+  const durs = shown.map((i) => i.duration_s).filter((x) => x != null);
+  const week = shown.filter((i) => i.start > Date.now() / 1000 - 7 * 86400).length;
+  const by = {};
+  list.forEach((i) => (i.signals || []).forEach((n) => { by[n] = (by[n] || 0) + 1; }));
+  mount('#incident-summary', list.length ? [
+    kv([['shown', shown.length], ['last 7 days', week],
+        ['longest', durs.length ? dur(Math.max(...durs)) : '—'], ['average', durs.length ? dur(durs.reduce((a, b) => a + b, 0) / durs.length) : '—']]),
+    h('div', {}, h('span', { class: 'muted' }, 'Most often failing: '), Object.keys(by).sort((a, b) => by[b] - by[a]).map((n) => chip(n + ' × ' + by[n]))),
+  ] : null);
+  mount('#incident-list', shown.length ? shown.map((i) => incidentCard(i, false)) : empty(list.length ? 'No incident matches.' : 'No incidents recorded.'));
 }
 
 // ---------- render: recovery ----------------------------------------------------------------------------------------
@@ -209,6 +312,19 @@ function renderRecovery() {
     (x.disagreements || []).length
       ? h('div', {}, h('span', { class: 'muted' }, 'The host monitor does not list: '), x.disagreements.map((k) => chip(k, 'fail')))
       : h('p', { class: 'note' }, 'The Watchdog and the host monitor agree.'));
+
+  const co = D.coordinator;
+  if (!co) mount('#coord', empty('The coordinator is not reporting.'));
+  else mount('#coord',
+    h('p', { class: 'note' }, co.mode === 'live' ? 'Live: one action at a time, and automatic actions wait while the host settles after one.'
+      : 'Shadow: it only counts what it would have held back; nothing is delayed.'),
+    co.in_flight ? h('p', { class: 'warn' }, 'In flight: ' + co.in_flight.actor + ' ' + co.in_flight.action + (co.in_flight.target ? ' ' + co.in_flight.target : '')) : h('p', { class: 'muted' }, 'Nothing is running.'),
+    co.settling ? h('p', {}, 'Settling after ' + co.settling.after + ': ' + dur(co.settling.seconds_left) + ' left') : null,
+    kv(Object.entries(co.counts || {}).map(([k, v]) => [nice(k), v])),
+    (co.recent || []).length ? [...co.recent].reverse().map((e) => h('div', { class: 'row' },
+      h('span', { class: 'lbl' }, e.actor), h('span', {}, e.action + (e.target ? ' ' + e.target : '')),
+      h('span', { class: e.ok === true ? 'ok' : e.ok === false ? 'fail' : 'warn' }, e.ok === true ? 'ok' : e.ok === false ? 'failed' : 'running'),
+      h('span', { class: 'muted' }, dur(e.ago_s) + ' ago'))) : empty('No recent actions.'));
 
   const c = D.container_recovery;
   if (!c) mount('#containers', empty('Container recovery is not reporting.'));
@@ -283,6 +399,38 @@ function triggerAction(key) {
   if (D) renderControls();
 }
 
+// ---------- render: system -------------------------------------------------------------------------------------------------
+function renderSystem() {
+  const s = X.self;
+  if (!s) {
+    const note = empty(token() ? 'Loading…' : 'Unlock to see the Watchdog Pi’s own health and settings.');
+    mount('#self', note); mount('#settings', empty(token() ? 'Loading…' : 'Unlock to see the settings.'));
+    return;
+  }
+  const gb = (b) => (b / 1e9).toFixed(1) + ' GB';
+  const th = s.throttled;
+  const off = s.now - Date.now() / 1000;
+  mount('#self',
+    kv([['version', s.version || '?'], ['Python', s.python], ['Pi up', dur(s.uptime_s)], ['Watchdog up', dur(s.process_uptime_s)], ['cores', s.cpus]]),
+    meter('CPU load', s.load && s.cpus ? s.load[0] / s.cpus * 100 : null, s.load ? s.load.join(' / ') : '?', 70, 100),
+    meter('Memory', s.mem_pct, s.mem_pct != null ? s.mem_pct + '%' : '?', 80, 92),
+    meter('Swap', s.swap_pct, s.swap_pct != null ? s.swap_pct + '%' : '?', 30, 70),
+    meter('SD card used', s.disk && s.disk.used_pct, s.disk ? gb(s.disk.free_b) + ' free of ' + gb(s.disk.total_b) : '?', 80, 90),
+    meter('Temperature', s.temp_c, s.temp_c != null ? s.temp_c + ' °C' : '?', 70, 80),
+    h('div', {},
+      !th ? chip('power: unknown', 'warn')
+        : (th.undervoltage_now || th.throttled_now || th.freq_capped_now || th.temp_limit_now)
+          ? [th.undervoltage_now && chip('under-voltage now', 'fail'), th.throttled_now && chip('throttled now', 'fail'),
+             th.freq_capped_now && chip('frequency capped now', 'fail'), th.temp_limit_now && chip('temperature limit now', 'fail')]
+          : th.undervoltage_occurred || th.throttled_occurred ? chip('under-voltage or throttling since boot (' + th.raw + ')', 'warn') : chip('power OK (' + th.raw + ')'),
+      chip(s.ntp_synced === true ? 'clock synced' : s.ntp_synced === false ? 'clock NOT synced' : 'clock sync unknown', s.ntp_synced === false ? 'warn' : ''),
+      Math.abs(off) > 120 ? chip('clock differs from this browser by ' + dur(Math.abs(off)), 'warn') : null));
+  const st = X.settings || {};
+  mount('#settings', Object.keys(st).length
+    ? h('dl', { class: 'settings' }, Object.keys(st).flatMap((k) => [h('dt', {}, k), h('dd', {}, typeof st[k] === 'object' && st[k] !== null ? JSON.stringify(st[k]) : String(st[k]))]))
+    : empty('No settings returned.'));
+}
+
 // ---------- logs ----------------------------------------------------------------------------------------------------
 let logLines = [];
 function renderLogs() {
@@ -305,12 +453,14 @@ function logAuto() {
 }
 
 // ---------- tabs + boot ---------------------------------------------------------------------------------------------
-const TABS = ['overview', 'incidents', 'recovery', 'controls', 'logs'];
+const TABS = ['overview', 'incidents', 'recovery', 'controls', 'system', 'logs'];
 function showTab() {
   const t = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
   TABS.forEach((n) => { $('#tab-' + n).hidden = n !== t; });
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
   if (t === 'logs') fetchLogs(false);
+  if (t === 'incidents') loadIncidents();
+  if (t === 'system') loadSystem();
 }
 document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => { location.hash = b.dataset.tab; }));
 window.addEventListener('hashchange', showTab);
@@ -320,6 +470,20 @@ $('#log-refresh').addEventListener('click', () => fetchLogs(true));
 $('#log-auto').addEventListener('change', logAuto);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 
+$('#unlock').addEventListener('submit', unlockSubmit);
+$('#unlock-cancel').addEventListener('click', () => { $('#unlock').hidden = true; });
+$('#hist-hours').addEventListener('change', () => { X.history = null; if (D) { renderChecks(); renderTrend(); } loadHistory(); });
+$('#incident-filter').addEventListener('change', () => { if (D) renderIncidents(); });
+setInterval(() => {            // the heavier detail changes slowly: once a minute is plenty
+  if (document.hidden || !token()) return;
+  loadHistory();
+  const t = currentTab();
+  if (t === 'incidents') loadIncidents();
+  if (t === 'system') loadSystem();
+}, 60000);
+
+renderAuth();
 showTab();
+loadHistory();
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 10000);
