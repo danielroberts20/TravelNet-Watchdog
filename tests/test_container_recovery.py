@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
+import approvals
 import container_recovery as cr_mod
 from container_recovery import ContainerRecovery, RESTART
 
@@ -127,7 +128,7 @@ class Stop(Exception):
     pass
 
 
-def loop(wd, tmp_path, cycles, running_by_cycle, live=False, api_down_at=None, restart_ok=True):
+def loop(wd, tmp_path, cycles, running_by_cycle, live=False, api_down_at=None, restart_ok=True, extra=None):
     """Run the real loop with a healthy TravelNet and a scripted probe. Returns (pushes, restarts, status)."""
     import observer as obs
     clock = {"t": 1_800_000_000.0, "cycle": 0}
@@ -170,7 +171,9 @@ def loop(wd, tmp_path, cycles, running_by_cycle, live=False, api_down_at=None, r
         "gate_restart_api": lambda: (True, "stub"), "gate_restart_stack": lambda: (True, "stub"),
         "gate_reboot": lambda: (True, "stub"), "gate_restart_container": restart,
         "ACTION_MODE": "live" if live else "shadow", "CONTAINER_RECOVERY": "live" if live else "shadow",
+        "notify_with_actions": lambda *a, **k: None,
     }
+    patches.update(extra or {})
     ctxs = [patch.object(wd, k, v) for k, v in patches.items()]
     ctxs.append(patch.object(obs, "_DEFAULT_FETCH_PROBE", probe))
     for c in ctxs:
@@ -233,3 +236,115 @@ def test_the_drill_replays_every_container_scenario_without_surprises():
     restarts = [l for l in out["container: restarts never help"] if "restart trevor" in l]
     assert len(restarts) == 2 and any("BUDGET SPENT" in l for l in out["container: restarts never help"])
     assert "nothing" in out["container: Docker brings it back at 10 m"][0]
+
+
+# ---------------- approve-from-phone in the loop ----------------
+
+def test_loop_budget_spent_proposes_a_restart_but_sends_no_button_in_shadow(wd, tmp_path):
+    buttons = []
+    pushes, restarts, status = loop(wd, tmp_path, 120, trevor_down_from(6), live=True,
+                                    extra={"APPROVALS": "shadow", "notify_with_actions": lambda *a: buttons.append(a)})
+    assert buttons == []
+    assert sum("Would ask you to approve: restart container trevor" in b for _, b in pushes) == 1       # once, not every cycle
+    assert [x["action"] for x in status["approvals"]["pending"]] == ["restart_container"]
+    assert status["approvals"]["mode"] == "shadow"
+
+
+def test_loop_budget_spent_sends_one_approve_button_in_live(wd, tmp_path):
+    buttons = []
+    pushes, restarts, status = loop(wd, tmp_path, 120, trevor_down_from(6), live=True,
+                                    extra={"APPROVALS": "live", "APPROVAL_BASE_URL": "http://wd.example:9001",
+                                           "notify_with_actions": lambda *a: buttons.append(a)})
+    assert len(buttons) == 1
+    title, body, actions = buttons[0]
+    assert "restart container trevor" in body and len(actions) == 1
+    a = actions[0]
+    assert a["url"].startswith("http://wd.example:9001/approve/") and "?sig=" in a["url"]
+    assert a["urlBackgroundOptions"] == {"httpMethod": "POST"} and a["keepNotification"] is False
+    assert status["approvals"]["mode"] == "live"
+    assert a["url"].split("sig=")[1] not in str(status["approvals"])           # the signature never reaches /status
+
+
+def test_loop_runs_an_approved_action_once_and_reports_it(wd, tmp_path):
+    import time as _t
+    ran, pushes_local = [], []
+    st = approvals.ApprovalStore(approvals.derive_key("test-admin-token"))
+
+    def fake_gate_ping():
+        ran.append("ping")
+        return True, "ok"
+    state = {"done": False}
+
+    def notify_actions(title, body, actions):
+        if not state["done"]:                                                 # the "phone" taps Approve straight away
+            state["done"] = True
+            url = actions[0]["url"]
+            pid, sig = url.rsplit("/", 1)[1].split("?sig=")
+            code, _ = approvals.STORE.approve(pid, sig, loop_clock())
+            ran.append(f"tap:{code}")
+    loop_clock = lambda: 1_800_000_000.0 + 60 * 60
+    pushes, restarts, status = loop(wd, tmp_path, 120, trevor_down_from(6), live=True,
+                                    extra={"APPROVALS": "live", "APPROVAL_BASE_URL": "http://wd.example:9001",
+                                           "notify_with_actions": notify_actions,
+                                           "gate_ping": fake_gate_ping})
+    assert "tap:200" in ran
+    assert [n for _, n in restarts].count("trevor") == 3                       # 2 automatic + the approved one
+    assert any("Approved: restart container trevor" in b for _, b in pushes)
+    assert any("restart container trevor: done" in b for _, b in pushes)
+
+
+# ---------------- the two helpers, directly ----------------
+
+def make_store():
+    return approvals.ApprovalStore(approvals.derive_key("t"))
+
+
+def test_propose_in_shadow_describes_and_in_live_adds_one_button(wd):
+    pushes, buttons = [], []
+    push = lambda t, b: pushes.append((t, b))
+    push_a = lambda t, b, a: buttons.append((t, b, a))
+    s1 = make_store()
+    assert wd._propose("restart_stack", "", "r", T, push, push_a, store=s1, mode="shadow", base_url="http://x") is not None
+    assert pushes and "shadow" in pushes[0][0] and buttons == []
+    s2 = make_store()
+    pushes.clear()
+    assert wd._propose("restart_stack", "", "r", T, push, push_a, store=s2, mode="live", base_url="") is not None
+    assert pushes and buttons == []                                           # live but no address: still no button
+    s3 = make_store()
+    pushes.clear()
+    p = wd._propose("restart_stack", "", "r", T, push, push_a, store=s3, mode="live", base_url="http://x:1")
+    assert pushes == [] and len(buttons) == 1 and p.id in buttons[0][2][0]["url"]
+    assert wd._propose("restart_stack", "", "r", T + 1, push, push_a, store=s3, mode="live", base_url="http://x:1") is None
+    assert len(buttons) == 1                                                  # no second push for the same open proposal
+
+
+def test_approved_actions_run_only_in_live_only_for_allowed_targets_and_once(wd):
+    pushes, calls = [], []
+    push = lambda t, b: pushes.append((t, b))
+    fns = {"restart_container": lambda n: (calls.append(("c", n)) or (True, "ok")), "restart_stack": lambda: (calls.append("s") or (True, "ok")),
+           "reboot_graceful": lambda: (calls.append("r") or (True, "ok")), "selftest": lambda: (calls.append("t") or (True, "pong"))}
+    for mode, expect in (("shadow", []), ("live", ["s"])):
+        calls.clear()
+        s = make_store()
+        p = s.propose("restart_stack", "", "r", T)
+        s.approve(p.id, s.sign(p), T + 1)
+        assert wd._approvals_step(T + 2, push, store=s, mode=mode, fns=fns) == (None if not expect else "approved:restart_stack")
+        assert calls == expect
+        assert wd._approvals_step(T + 3, push, store=s, mode=mode, fns=fns) is None      # taken once
+    s = make_store()
+    p = s.propose("restart_container", "prefect-server", "r", T)                 # not a container the Watchdog may restart
+    s.approve(p.id, s.sign(p), T + 1)
+    calls.clear()
+    assert wd._approvals_step(T + 2, push, store=s, mode="live", fns=fns, container_names=["trevor"]) is None
+    assert calls == [] and any("Refused" in b for _, b in pushes)
+
+
+def test_the_signature_is_never_logged(wd, caplog):
+    caplog.set_level(logging.DEBUG)
+    s = make_store()
+    pushes = []
+    p = wd._propose("restart_stack", "", "r", T, lambda t, b: pushes.append(b), lambda t, b, a: None, store=s, mode="live", base_url="http://x:1")
+    sig = s.sign(p)
+    s.approve(p.id, sig, T + 1)
+    wd._approvals_step(T + 2, lambda t, b: pushes.append(b), store=s, mode="live", fns={"restart_stack": lambda: (True, "ok")})
+    assert sig not in caplog.text and not any(sig in b for b in pushes)

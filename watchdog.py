@@ -82,8 +82,8 @@ from checks import (
     check_cert_expiry,
     )
 from actions import (ssh_restart_docker, ssh_reboot_travelnet, shelly_power_cycle,
-                     gate_restart_api, gate_restart_stack, gate_reboot, gate_restart_container)
-from notify import notify
+                     gate_restart_api, gate_restart_stack, gate_reboot, gate_restart_container, gate_ping)
+from notify import notify, notify_with_actions
 from dns_pin import pin_host_to_ip
 from cert_pin import PinnedFingerprintAdapter, leaf_fingerprint_from_file
 from config import (
@@ -112,8 +112,10 @@ from config import (
     OVERLOAD_HOLD_SECONDS,
     HOST_FRESH_SECONDS,
     CONTAINER_RECOVERY, CONTAINER_RECOVERY_NAMES, CONTAINER_GRACE_SECONDS, CONTAINER_COOLDOWN_SECONDS,
-    CONTAINER_RESTART_BUDGET, CONTAINER_BUDGET_WINDOW_SECONDS,
+    CONTAINER_RESTART_BUDGET, CONTAINER_BUDGET_WINDOW_SECONDS, APPROVALS, APPROVAL_TTL_SECONDS, APPROVAL_BASE_URL,
+    WATCHDOG_ADMIN_TOKEN,
 )
+import approvals
 import container_recovery
 import healthcheck
 import ladder
@@ -232,7 +234,51 @@ def _note_shadow(legacy: "ladder.Decision", v2: "ladder.Decision", seen: set, pu
     push("🕶️ Watchdog (shadow)", f"New ladder would {what}; legacy ladder does {legacy.action}. No change made.")
 
 
-def _container_recovery_step(cr, observer, now, healthy, maintenance, seen: set, push, restart=None) -> str | None:
+def _propose(action, target, reason, now, push, push_actions, store=None, mode=None, base_url=None):
+    """Ask the person to approve one action. Shadow (the default) only describes it, with no button; live adds a button
+    whose one-time link makes the phone POST to this Watchdog. Returns the proposal, or None if nothing new was proposed."""
+    store = store or approvals.STORE
+    mode = APPROVALS if mode is None else mode
+    base_url = APPROVAL_BASE_URL if base_url is None else base_url
+    p = store.propose(action, target, reason, now)
+    if p is None:
+        return None
+    if mode != "live" or not base_url:
+        push("🕶️ Watchdog (shadow)", f"Would ask you to approve: {p.label()} ({reason}). No button sent.")
+        return p
+    url = f"{base_url}/approve/{p.id}?sig={store.sign(p)}"
+    push_actions("🙋 Watchdog needs you", f"{reason}. Approve to {p.label()}? Valid {int(store.ttl_s // 60)} min, works once.",
+                 [{"name": "Approve", "url": url, "urlBackgroundOptions": {"httpMethod": "POST"}, "keepNotification": False}])
+    log.info(f"Approval proposed: {p.label()} (id {p.id})")
+    return p
+
+
+def _approvals_step(now, push, store=None, mode=None, fns=None, container_names=None) -> str | None:
+    """Run what the person approved since the last cycle. Never raises. Returns the action label if something ran."""
+    store = store or approvals.STORE
+    mode = APPROVALS if mode is None else mode
+    names = CONTAINER_RECOVERY_NAMES if container_names is None else container_names
+    fns = fns or {approvals.RESTART_CONTAINER: gate_restart_container, approvals.RESTART_STACK: gate_restart_stack,
+                  approvals.REBOOT_GRACEFUL: gate_reboot, approvals.SELFTEST: gate_ping}
+    for p in store.expire(now):
+        log.info(f"Approval expired unused: {p.label()} (id {p.id})")
+    ran = None
+    for p in store.take_approved(now):
+        if mode != "live":
+            continue
+        if p.action == approvals.RESTART_CONTAINER and p.target not in names:
+            push("⚠️ Watchdog", f"Refused the approved restart of {p.target}: it is not a container the Watchdog may restart.")
+            continue
+        push("🔄 Watchdog", f"Approved: {p.label()}. Running it now.")
+        fn = fns[p.action]
+        ok, detail = fn(p.target) if p.action == approvals.RESTART_CONTAINER else fn()
+        log.info(f"Approved action {p.action} {p.target}: {ok} — {detail}")
+        push("✅ Watchdog" if ok else "⚠️ Watchdog", f"{p.label()}: {'done' if ok else 'failed'} — {detail[-120:]}")
+        ran = f"approved:{p.action}"
+    return ran
+
+
+def _container_recovery_step(cr, observer, now, healthy, maintenance, seen: set, push, restart=None, propose=None) -> str | None:
     """One cycle of per-container recovery. Shadow (the default) only says what it WOULD do; it never raises.
     Returns the action label when a restart really ran, for the incident history."""
     host = ladder.host_view(observer.host, now, HOST_FRESH_SECONDS)
@@ -245,6 +291,8 @@ def _container_recovery_step(cr, observer, now, healthy, maintenance, seen: set,
             observer.set_extra(Issue(key, "critical", "Container keeps failing",
                                      f"{v.container} is down and {v.why}. It needs a person: no more automatic restarts "
                                      "until the window passes.", remind_s=3600))
+            if propose:
+                propose(approvals.RESTART_CONTAINER, v.container, f"{v.container} keeps failing: {v.why}")
         else:
             observer.clear_extra(key)
         if v.action != container_recovery.RESTART:
@@ -310,6 +358,7 @@ def run():
         CONTAINER_BUDGET_WINDOW_SECONDS)
     cont_rec.load(saved.get("container_recovery"), time.time())
     cont_shadow_seen: set = set()
+    approvals.configure(WATCHDOG_ADMIN_TOKEN, APPROVAL_TTL_SECONDS)
     incident_log = IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, close_after=RECOVERY_THRESHOLD)
     incident_log.load()
     last_saved: dict = {}
@@ -545,6 +594,11 @@ def run():
                     observer.set_extra(Issue("power_cycle_withheld", "critical", "Power cycle withheld",
                                              "TravelNet is down but the host reports storage trouble, so no automatic "
                                              "power cycle will run. Decide manually (status page power-cycle button)."))
+                    try:
+                        _propose(approvals.REBOOT_GRACEFUL, "", "TravelNet is down and the host reports storage trouble, "
+                                 "so no automatic power cycle will run", now, notify, notify_with_actions)
+                    except Exception as e:
+                        log.warning(f"Approval proposal error: {type(e).__name__}: {e}")
                 if decision.action == ladder.POWER_CYCLE:
                     _auto_power_cycle(decision.pico, decision.notify)
                     last_action = decision.action
@@ -580,10 +634,21 @@ def run():
         # --- Per-container recovery (shadow unless CONTAINER_RECOVERY=live and ACTION_MODE=live; never breaks the loop) ---
         try:
             ran = _container_recovery_step(cont_rec, observer, now, travelnet_healthy, is_maintenance_mode(),
-                                           cont_shadow_seen, notify)
+                                           cont_shadow_seen, notify,
+                                           propose=lambda a, t, r: _propose(a, t, r, now, notify, notify_with_actions))
             cycle_action = cycle_action or ran
         except Exception as e:
             log.warning(f"Container recovery error: {type(e).__name__}: {e}")
+
+        # --- Approved-from-phone actions (live only; one tap, one action, once; never breaks the loop) ---
+        try:
+            approved = _approvals_step(now, notify)
+            if approved:
+                cycle_action = cycle_action or approved
+                if approved in ("approved:" + approvals.RESTART_STACK, "approved:" + approvals.REBOOT_GRACEFUL):
+                    last_recovery_at = now          # the ladder gives the approved action its cooldown
+        except Exception as e:
+            log.warning(f"Approvals error: {type(e).__name__}: {e}")
 
         # --- Incident history (observe only; never breaks the loop) ---
         try:
@@ -652,6 +717,7 @@ def run():
             host=observer.host,
             data=observer.data,
             xcheck=getattr(observer, "xcheck", None),
+            approvals={"mode": APPROVALS if APPROVAL_BASE_URL else "shadow", "pending": approvals.STORE.status(now)},
             container_recovery={"mode": "live" if (ACTION_MODE == "live" and CONTAINER_RECOVERY == "live") else "shadow", **cont_rec.last},
             incidents=incident_log.status(),
             action_mode=ACTION_MODE,
