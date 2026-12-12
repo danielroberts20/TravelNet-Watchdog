@@ -69,8 +69,11 @@
     <div class="card">
       <h2>Actions</h2>
       <p class="note" id="action-note"></p>
-      <div id="actions" class="grid actions"></div>
+      <div id="action-running"></div>
+      <div id="actions" class="actions"></div>
+      <div id="confirm"></div>
     </div>
+    <div class="card"><h2>Action history</h2><div id="action-log"></div></div>
   </div>
 
   <div id="tab-system" class="tab" hidden>
@@ -82,11 +85,16 @@
     <div class="card">
       <h2>Watchdog log</h2>
       <div class="toolbar">
+        <label>Source <select id="log-source"><option value="watchdog">watchdog</option></select></label>
         <label>Lines <select id="log-n"><option>50</option><option selected>100</option><option>200</option><option>500</option></select></label>
         <label>Level <select id="log-level"><option value="all">all</option><option value="warn">warnings and errors</option><option value="error">errors only</option></select></label>
         <input id="log-find" type="search" placeholder="Filter text" aria-label="Filter log text">
         <label class="inline"><input type="checkbox" id="log-auto"> Auto-refresh</label>
+        <label class="inline"><input type="checkbox" id="log-follow" checked> Follow</label>
+        <label class="inline"><input type="checkbox" id="log-wrap" checked> Wrap</label>
         <button id="log-refresh">Refresh</button>
+        <button id="log-download">Download</button>
+        <span id="log-count" class="note"></span>
       </div>
       <pre id="log-pre" class="log"></pre>
     </div>

@@ -49,7 +49,7 @@ function api(url, opts, interactive) {
 }
 
 // Detail the page can only read with the token: history, the full incident list, the Watchdog Pi's health, settings.
-const X = { history: null, incidents: null, self: null, settings: null };
+const X = { history: null, incidents: null, self: null, settings: null, actions: null, actionlog: null, sources: null };
 function detail(url) {
   return api(url, {}, false).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 }
@@ -62,7 +62,7 @@ function showUnlock() { $('#unlock').hidden = false; $('#unlock-msg').textConten
 function lock() {
   sessionStorage.removeItem('wdToken');
   Object.keys(X).forEach((k) => { X[k] = null; });
-  logLines = [];
+  logLines = []; pendingAction = null;
   renderAuth(); if (D) render(); showTab();
 }
 function unlockSubmit(e) {
@@ -89,17 +89,33 @@ function loadSystem() {
   if (!token()) return Promise.resolve();
   return Promise.all([detail('/self'), detail('/settings')]).then(([a, b]) => { X.self = a; X.settings = b && b.settings; if (D) renderSystem(); });
 }
+function loadActions() {
+  if (!token()) return Promise.resolve();
+  return Promise.all([detail('/actions'), detail('/actions/log?n=30')]).then(([a, l]) => {
+    X.actions = a && a.actions; X.actionlog = l && l.entries; if (D) { renderControls(); renderActionLog(); }
+  });
+}
+function loadSources() {
+  if (!token() || X.sources) return Promise.resolve();
+  return detail('/logs/sources').then((j) => {
+    X.sources = j && j.sources;
+    if (X.sources) { const sel = $('#log-source'), keep = sel.value; sel.replaceChildren(...X.sources.map((n) => h('option', { value: n }, n))); sel.value = X.sources.includes(keep) ? keep : 'watchdog'; }
+  });
+}
 function loadDetails() {
   const t = currentTab();
   loadHistory();
   if (t === 'incidents') loadIncidents();
   if (t === 'system') loadSystem();
+  if (t === 'controls') loadActions();
+  if (t === 'logs') { loadSources(); fetchLogs(false); }
 }
 
 // ---------- state + polling -----------------------------------------------------------------------------------------
 let D = null;            // last /status
 let fetchedAt = 0;       // browser time of the last good /status
 let lastError = null;
+let fastTimer = null;    // quick re-polling while a manual action runs
 
 function refresh() {
   return fetch('/status', { cache: 'no-store' })
@@ -173,7 +189,11 @@ function render() {
   mount('#foot', 'Refreshes every 10 s while this tab is visible · last update ' + new Date(fetchedAt).toLocaleTimeString() +
     (lastError ? ' · last attempt failed: ' + lastError : ''));
   renderChecks(); renderHost(); renderTrend(); renderData(); renderCerts();
-  renderIncidents(); renderRecovery(); renderControls(); renderSystem();
+  renderIncidents(); renderRecovery(); renderControls(); renderSystem(); renderActionLog();
+  const running = !!(D.last_action && D.last_action.running);
+  if (wasRunning && !running) loadActions();
+  wasRunning = running;
+  if (running && !fastTimer) fastTimer = setTimeout(() => { fastTimer = null; refresh(); }, 2000);
 }
 
 // ---------- render: overview ----------------------------------------------------------------------------------------
@@ -359,11 +379,16 @@ function renderRecovery() {
 }
 
 // ---------- render + behaviour: controls ----------------------------------------------------------------------------
-const ACTIONS = [
-  ['restart-docker', 'Restart Docker'], ['rebuild-docker', 'Rebuild Docker'], ['reboot-travelnet', 'Reboot TravelNet Pi'],
-  ['power-cycle', 'Power cycle'], ['wake-pc', 'Wake PC'], ['shutdown-pc', 'Shut down PC'],
+const ACTION_FALLBACK = [
+  { key: 'restart-docker', label: 'Restart Docker stack', risk: 'production', description: '' },
+  { key: 'rebuild-docker', label: 'Rebuild Docker stack', risk: 'production', description: '' },
+  { key: 'reboot-travelnet', label: 'Reboot TravelNet Pi', risk: 'production', description: '' },
+  { key: 'power-cycle', label: 'Power cycle TravelNet Pi', risk: 'production', description: '' },
+  { key: 'wake-pc', label: 'Wake the PC', risk: 'pc', description: '' },
+  { key: 'shutdown-pc', label: 'Shut down the PC', risk: 'pc', description: '' },
 ];
-const armed = {};
+let pendingAction = null;     // the action whose confirmation panel is open
+let wasRunning = false;
 
 function renderControls() {
   const on = D.maintenance_mode;
@@ -371,32 +396,71 @@ function renderControls() {
   mount('#maint',
     h('p', {}, on ? h('span', { class: 'warn' }, 'ACTIVE') : h('span', { class: 'muted' }, 'Inactive'),
       on ? ' · ' + (D.maintenance_forced ? 'forced · ' : '') + 'expires in ' + dur(left) : ''),
+    h('p', { class: 'note' }, 'A 10-minute window in which the Watchdog counts nothing and recovers nothing. Use it before any work on the TravelNet Pi.'),
     h('div', { class: 'toolbar' },
-      on ? h('button', { onclick: () => maint('DELETE', '/maintenance') }, 'Clear')
+      on ? [h('button', { onclick: () => maint('POST', '/maintenance') }, 'Renew 10 min'), h('button', { onclick: () => maint('DELETE', '/maintenance') }, 'Clear')]
          : [h('button', { onclick: () => maint('POST', '/maintenance') }, 'Enable (10 min)'),
             h('button', { onclick: () => maint('POST', '/maintenance?force=1') }, 'Force enable')]));
-  const busy = D.last_action && D.last_action.running;
-  $('#action-note').textContent = 'Actions here run for real against the TravelNet Pi (actions mode: ' + (D.action_mode || '?') +
-    '). Click twice to confirm. Only one action runs at a time.';
-  mount('#actions', ACTIONS.map(([key, label]) => {
-    const b = h('button', { 'data-action': key }, armed[key] ? 'Confirm? ' + label : label);
-    b.disabled = !!busy && !armed[key];
-    if (armed[key]) b.classList.add('armed');
-    b.addEventListener('click', () => triggerAction(key));
-    return b;
+
+  const la = D.last_action, busy = !!(la && la.running), unlocked = !!token();
+  $('#action-note').textContent = 'These run for real against the live system, whatever the Watchdog\'s own actions mode is (now: ' + (D.action_mode || '?') +
+    '). One action at a time. Every request, including refused ones, is kept in the history below.';
+  mount('#action-running', busy ? h('div', { class: 'running' }, 'Running: ' + la.name + ' for ' + dur(Date.now() / 1000 - la.started_at) + '…') : null);
+  mount('#actions', (X.actions || ACTION_FALLBACK).map((a) => {
+    const cool = a.cooldown_left_s || 0;
+    const b = h('button', { onclick: () => openConfirm(a) }, 'Run…');
+    b.disabled = busy || cool > 0 || !unlocked;
+    return h('div', { class: 'act ' + a.risk },
+      h('div', { class: 't' }, a.label),
+      a.description ? h('div', { class: 'd' }, a.description) : h('div', { class: 'd' }),
+      h('div', {}, chip(a.risk === 'production' ? 'changes the TravelNet Pi' : 'compute PC only', a.risk === 'production' ? 'fail' : ''),
+        cool > 0 ? chip('available again in ' + dur(cool), 'warn') : null),
+      b);
   }));
+  if (!unlocked) $('#action-note').textContent += ' Unlock to run anything.';
 }
 
-function maint(method, url) { api(url, { method }, true).then(refresh).catch(() => {}); }
+function openConfirm(a) { pendingAction = a; renderConfirm(); }
+function closeConfirm() { pendingAction = null; renderConfirm(); }
+function renderConfirm(message) {
+  const a = pendingAction;
+  if (!a) return mount('#confirm', message ? h('p', { class: 'note' }, message) : null);
+  const prod = a.risk === 'production';
+  const go = h('button', { class: prod ? 'danger' : '', onclick: () => runAction(a) }, 'Run now');
+  const input = h('input', { type: 'text', autocomplete: 'off', placeholder: a.key, 'aria-label': 'Type ' + a.key + ' to confirm' });
+  go.disabled = prod;
+  input.addEventListener('input', () => { go.disabled = input.value.trim() !== a.key; });
+  mount('#confirm', h('div', { class: 'confirm ' + a.risk },
+    h('h3', {}, a.label),
+    h('p', { class: 'note' }, a.description),
+    prod ? h('p', { class: 'warn' }, 'This changes the live TravelNet system. If you are about to do planned work, enable maintenance mode first.') : null,
+    prod ? [h('label', {}, 'Type ', h('b', {}, a.key), ' to confirm'), input] : null,
+    h('div', { class: 'btns' }, go, h('button', { onclick: closeConfirm }, 'Cancel'))));
+  if (prod) input.focus();
+}
+function runAction(a) {
+  api('/action/' + a.key + '?confirm=yes', { method: 'POST' }, true)
+    .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
+    .then(({ ok, j }) => {
+      pendingAction = null;
+      renderConfirm(ok ? a.label + ' started.' : (j.error || 'The Watchdog refused the request.') + (j.retry_after_seconds ? ' (try again in ' + dur(j.retry_after_seconds) + ')' : ''));
+      refresh().then(loadActions);
+    }).catch(() => renderConfirm('Could not reach the Watchdog, or the token was refused.'));
+}
+function maint(method, url) { api(url, { method }, true).then(() => refresh().then(loadActions)).catch(() => {}); }
 
-function triggerAction(key) {
-  if (armed[key]) {
-    clearTimeout(armed[key]); delete armed[key];
-    api('/action/' + key + '?confirm=yes', { method: 'POST' }, true).then(() => setTimeout(refresh, 600)).catch(() => {});
-  } else {
-    armed[key] = setTimeout(() => { delete armed[key]; if (D) renderControls(); }, 5000);
-  }
-  if (D) renderControls();
+function renderActionLog() {
+  const list = X.actionlog;
+  if (!list) return mount('#action-log', empty(token() ? 'Loading…' : 'Unlock to see what has been done from this page.'));
+  if (!list.length) return mount('#action-log', empty('Nothing has been done from this page yet.'));
+  const cls = { ok: 'ok', failed: 'fail', refused: 'warn', started: 'muted', on: 'warn', forced: 'warn', off: 'ok' };
+  mount('#action-log', h('div', { class: 'alog' }, list.map((e) => h('div', { class: 'row' },
+    h('span', { class: 'lbl' }, when(e.t)),
+    h('span', {}, e.event === 'maintenance' ? 'maintenance' : e.name),
+    h('span', { class: cls[e.status] || 'muted' }, e.status),
+    e.detail ? h('span', { class: 'muted' }, e.detail) : null,
+    e.duration_s != null ? h('span', { class: 'muted' }, dur(e.duration_s)) : null,
+    e.ip ? h('span', { class: 'ip' }, e.ip) : null))));
 }
 
 // ---------- render: system -------------------------------------------------------------------------------------------------
@@ -433,23 +497,35 @@ function renderSystem() {
 
 // ---------- logs ----------------------------------------------------------------------------------------------------
 let logLines = [];
-function renderLogs() {
+function filteredLog() {
   const level = $('#log-level').value, find = $('#log-find').value.toLowerCase();
-  const pre = $('#log-pre');
-  const rows = logLines.filter((l) => (level === 'all' || (level === 'error' ? /ERROR|CRITICAL/.test(l) : /WARNING|ERROR|CRITICAL/.test(l)))
+  return logLines.filter((l) => (level === 'all' || (level === 'error' ? /ERROR|CRITICAL/.test(l) : /WARNING|ERROR|CRITICAL/.test(l)))
     && (!find || l.toLowerCase().includes(find)));
+}
+function renderLogs() {
+  const pre = $('#log-pre'), rows = filteredLog();
+  pre.classList.toggle('nowrap', !$('#log-wrap').checked);
+  $('#log-count').textContent = logLines.length ? rows.length + ' of ' + logLines.length + ' lines' : '';
   pre.replaceChildren(...(rows.length ? rows.map((l) => h('div', { class: /ERROR|CRITICAL/.test(l) ? 'le' : /WARNING/.test(l) ? 'lw' : '' }, l))
     : [h('span', { class: 'muted' }, logLines.length ? 'No lines match.' : 'No log lines yet. Press Refresh and enter the control token to read the log.')]));
-  pre.scrollTop = pre.scrollHeight;
+  if ($('#log-follow').checked) pre.scrollTop = pre.scrollHeight;
 }
 function fetchLogs(interactive) {
-  return api('/logs?n=' + $('#log-n').value, {}, interactive)
-    .then((r) => r.json()).then((d) => { logLines = d.lines || []; renderLogs(); }).catch(() => {});
+  const src = $('#log-source').value, n = Number($('#log-n').value);
+  const req = src === 'watchdog'
+    ? api('/logs?n=' + n, {}, interactive).then((r) => r.json()).then((d) => d.lines || [])
+    : api('/logs/' + encodeURIComponent(src), {}, interactive).then((r) => (r.ok ? r.text() : '')).then((t) => t.split('\n').filter(Boolean).slice(-n));
+  return req.then((lines) => { logLines = lines; renderLogs(); }).catch(() => {});
 }
 let logTimer = null;
 function logAuto() {
   clearInterval(logTimer);
   if ($('#log-auto').checked) logTimer = setInterval(() => { if (!document.hidden) fetchLogs(false); }, 10000);
+}
+function logDownload() {
+  const url = URL.createObjectURL(new Blob([filteredLog().join('\n') + '\n'], { type: 'text/plain' }));
+  const a = h('a', { href: url, download: $('#log-source').value + '.log' });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 // ---------- tabs + boot ---------------------------------------------------------------------------------------------
@@ -458,14 +534,17 @@ function showTab() {
   const t = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
   TABS.forEach((n) => { $('#tab-' + n).hidden = n !== t; });
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
-  if (t === 'logs') fetchLogs(false);
+  if (t === 'logs') { loadSources(); fetchLogs(false); }
   if (t === 'incidents') loadIncidents();
   if (t === 'system') loadSystem();
+  if (t === 'controls') loadActions();
 }
 document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => { location.hash = b.dataset.tab; }));
 window.addEventListener('hashchange', showTab);
 $('#log-refresh').addEventListener('click', () => fetchLogs(true));
-['log-n'].forEach((id) => $('#' + id).addEventListener('change', () => fetchLogs(true)));
+['log-n', 'log-source'].forEach((id) => $('#' + id).addEventListener('change', () => fetchLogs(true)));
+['log-follow', 'log-wrap'].forEach((id) => $('#' + id).addEventListener('change', renderLogs));
+$('#log-download').addEventListener('click', logDownload);
 ['log-level', 'log-find'].forEach((id) => $('#' + id).addEventListener('input', renderLogs));
 $('#log-auto').addEventListener('change', logAuto);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
@@ -480,6 +559,7 @@ setInterval(() => {            // the heavier detail changes slowly: once a minu
   const t = currentTab();
   if (t === 'incidents') loadIncidents();
   if (t === 'system') loadSystem();
+  if (t === 'controls') loadActions();
 }, 60000);
 
 renderAuth();

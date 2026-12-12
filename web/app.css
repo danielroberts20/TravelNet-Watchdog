@@ -74,3 +74,16 @@ input[type=search]{flex:1;min-width:120px}label.inline{display:flex;align-items:
 .settings{display:grid;grid-template-columns:minmax(200px,auto) 1fr;gap:3px 16px;font-size:12px}
 .settings dt{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--muted)}.settings dd{word-break:break-word}
 @media (max-width:480px){.settings{grid-template-columns:1fr}.settings dd{margin-bottom:6px}}
+
+.actions{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px}
+.act{background:var(--panel2);border-radius:8px;padding:10px 12px;border-left:3px solid var(--muted);display:flex;flex-direction:column;gap:6px}
+.act.production{border-left-color:var(--fail)}.act.pc{border-left-color:var(--accent)}
+.act .t{font-weight:600}.act .d{color:var(--muted);font-size:12px;flex:1}
+.confirm{border:1px solid var(--warn);border-radius:8px;padding:12px;margin-top:10px;background:var(--panel2)}
+.confirm.production{border-color:var(--fail)}
+.confirm input{font:inherit;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 8px;margin:6px 0;width:100%}
+.confirm .btns{display:flex;gap:8px;margin-top:6px}
+button.danger{border-color:var(--fail);color:var(--fail)}
+.running{border:1px solid var(--warn);border-radius:8px;padding:8px 12px;margin-bottom:10px;color:var(--warn)}
+.alog .row .lbl{width:150px}.alog .row .ip{margin-left:auto;font-size:11px;color:var(--muted)}
+.log.nowrap{white-space:pre;word-break:normal}

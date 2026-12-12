@@ -90,7 +90,7 @@ from config import (
     CHECK_INTERVAL_SECONDS,
     RECOVERY_COOLDOWN_SECONDS,
     RECOVERY_THRESHOLD,
-    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, HISTORY_PATH,
+    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, HISTORY_PATH, ACTION_LOG_PATH,
     TRAVELNET_HEARTBEAT_URL,
     TRAVELNET_LAN_HOST,
     WATCHDOG_TOKEN,
@@ -125,6 +125,7 @@ from observer import Observer
 from alerting import Issue
 from incidents import IncidentLog
 import history
+import actionlog
 from server import (
     start_server,
     is_maintenance_mode,
@@ -406,6 +407,7 @@ def run():
     incident_log = IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, close_after=RECOVERY_THRESHOLD)
     incident_log.load()
     history.configure(HISTORY_PATH).load(time.time())
+    actionlog.configure(ACTION_LOG_PATH)
     last_saved: dict = {}
     cycle_count = 0
     if consecutive_failures or power_cycles:

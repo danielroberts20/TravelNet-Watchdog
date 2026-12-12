@@ -16,6 +16,7 @@ import actions as _actions
 import recovery_state
 from notify import notify as _notify
 from config import CONTROL_BIND_HOST, INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
+import actionlog
 import adminview
 import history
 from incidents import IncidentLog
@@ -35,6 +36,15 @@ MAX_CONCURRENT_REQUESTS = 8          # beyond this the server answers 503 at onc
 MIRROR_RESPONSE_MAX_BYTES = 1024 * 1024
 # Manual requests only (the automatic recovery in watchdog.py calls the actions directly and has its own cap).
 ACTION_COOLDOWN_S = {"power-cycle": 600, "reboot-travelnet": 600}
+# What the admin page shows for each manual action. "production" ones change the TravelNet Pi; "pc" ones only the compute PC.
+_ACTION_INFO = {
+    "restart-docker":   ("Restart Docker stack", "production", "Restarts the TravelNet Docker stack. The API is down for a minute or two."),
+    "rebuild-docker":   ("Rebuild Docker stack", "production", "Rebuilds and restarts the TravelNet containers. Slower: several minutes of downtime."),
+    "reboot-travelnet": ("Reboot TravelNet Pi", "production", "Reboots the TravelNet Pi. Everything on it is down for a few minutes."),
+    "power-cycle":      ("Power cycle TravelNet Pi", "production", "Cuts mains power to the TravelNet Pi through the Shelly plug, then restores it. A hard stop: use it only when a reboot cannot work."),
+    "wake-pc":          ("Wake the PC", "pc", "Sends a Wake-on-LAN packet to the compute PC."),
+    "shutdown-pc":      ("Shut down the PC", "pc", "Shuts down the compute PC over SSH."),
+}
 MAINTENANCE_MAX_SECONDS = 600
 _LOG_PATH = "/home/dan/watchdog/watchdog.log"
 
@@ -182,6 +192,7 @@ def get_last_wol() -> str:
 
 
 def _run_action(name: str, fn):
+    started = time.time()
     with _lock:
         _last_action.update({
             "name": name,
@@ -216,6 +227,8 @@ def _run_action(name: str, fn):
             "running": False,
         })
     logger.info("Manual action finished: %s ok=%s", name, ok)
+    actionlog.LOG.record({"t": time.time(), "event": "action", "name": name, "status": "ok" if ok else "failed",
+                          "detail": str(detail)[:200], "duration_s": int(time.time() - started)})
     _notify("🛠️ Watchdog", f"Manual action {name} {'succeeded' if ok else 'FAILED'}: {str(detail)[:200]}")
 
 
@@ -309,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._get_logs(path, query)
 
-        elif path in ("/history", "/incidents", "/self", "/settings"):
+        elif path in ("/history", "/incidents", "/self", "/settings", "/actions", "/actions/log"):
             if not self._require_token():
                 return
             self._get_detail(path, query)
@@ -317,6 +330,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _refuse(self, name: str, code: int, body: dict, why: str):
+        """A refused manual action: it is told to the caller and kept in the audit trail."""
+        actionlog.LOG.record({"t": time.time(), "event": "action", "name": name, "status": "refused",
+                              "ip": self.client_address[0], "detail": why})
+        self._json_response(code, body)
 
     def _get_detail(self, path, query):
         """Read-only detail for the admin page. All of it needs the control token."""
@@ -333,6 +352,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json_response(200, {"incidents": IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH).recent(n)})
             elif path == "/self":
                 self._json_response(200, adminview.self_health())
+            elif path == "/actions":
+                now = time.time()
+                with _lock:
+                    running = bool(_last_action["running"])
+                    started = dict(_last_started)
+                self._json_response(200, {"running": running, "actions": [
+                    {"key": k, "label": label, "risk": risk, "description": desc,
+                     "cooldown_s": ACTION_COOLDOWN_S.get(_ACTION_MAP[k][0], 0),
+                     "cooldown_left_s": max(0, int(ACTION_COOLDOWN_S.get(_ACTION_MAP[k][0], 0) - (now - started.get(_ACTION_MAP[k][0], 0.0))))}
+                    for k, (label, risk, desc) in _ACTION_INFO.items() if k in _ACTION_MAP]})
+            elif path == "/actions/log":
+                self._json_response(200, {"entries": actionlog.LOG.recent(int(number("n", 50, 1, 300)))})
             else:
                 import config
                 self._json_response(200, {"settings": adminview.safe_settings(config)})
@@ -360,7 +391,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _get_logs(self, path, query):
-        if path == "/logs":
+        if path == "/logs/sources":
+            self._json_response(200, {"sources": ["watchdog"] + list(MIRROR_CONTAINERS)})
+        elif path == "/logs":
             try:
                 n = int(query.get("n", ["100"])[0])
                 n = max(1, min(n, 500))
@@ -435,6 +468,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/maintenance":
             forced = query.get("force") == ["1"]
             set_maintenance_mode(forced=forced)
+            actionlog.LOG.record({"t": time.time(), "event": "maintenance", "status": "forced" if forced else "on", "ip": self.client_address[0]})
             self._json_response(200, {
                 "status": "ok",
                 "maintenance_seconds": MAINTENANCE_MAX_SECONDS,
@@ -454,17 +488,19 @@ class Handler(BaseHTTPRequestHandler):
             if _cfg.COORDINATOR == "live" and name in _COORD_ACTION:
                 busy = coordinator.COORD.running(time.time())
                 if busy is not None:
-                    self._json_response(409, {"error": f"{busy.actor}'s {busy.action.replace('_', ' ')} is still running; try again in a minute"})
+                    self._refuse(name, 409, {"error": f"{busy.actor}'s {busy.action.replace('_', ' ')} is still running; try again in a minute"},
+                                 f"{busy.actor}'s {busy.action} is still running")
                     return
             with _lock:
                 if _last_action["running"]:
-                    self._json_response(409, {"error": "An action is already running"})
+                    self._refuse(name, 409, {"error": "An action is already running"}, "another action is running")
                     return
                 wait = ACTION_COOLDOWN_S.get(name, 0) - (time.time() - _last_started.get(name, 0.0))
                 if wait > 0:
-                    self._json_response(429, {"error": f"{name} was requested recently", "retry_after_seconds": int(wait) + 1})
+                    self._refuse(name, 429, {"error": f"{name} was requested recently", "retry_after_seconds": int(wait) + 1}, f"cooling down for {int(wait) + 1} s")
                     return
                 _last_started[name] = time.time()
+            actionlog.LOG.record({"t": time.time(), "event": "action", "name": name, "status": "started", "ip": self.client_address[0]})
             t = threading.Thread(target=_run_action, args=(name, fn), daemon=True)
             t.start()
             self._json_response(200, {"status": "started", "action": name})
@@ -478,6 +514,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_token():
                 return
             clear_maintenance_mode()
+            actionlog.LOG.record({"t": time.time(), "event": "maintenance", "status": "off", "ip": self.client_address[0]})
             self._json_response(200, {"status": "ok", "cleared": True})
         else:
             self.send_response(404)
