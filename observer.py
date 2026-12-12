@@ -84,6 +84,7 @@ class Observer:
         self._xcheck = xcheck or crosscheck.CrossCheck(XCHECK_CONTAINERS, XCHECK_MOUNTS, XCHECK_DISK_CRIT_PCT,
                                                        XCHECK_BACKUP_MAX_HOURS, XCHECK_MARGIN_SECONDS, XCHECK_CONFIRM_PROBES)
         self._x_issues: list[Issue] = []
+        self.containers: dict = {"known": False}     # the last probe's running containers, for container_recovery.py
         self.xcheck: dict = {"available": None}
         self._flap = FlapDetector(FLAP_WINDOW_SECONDS, FLAP_MIN_TRANSITIONS)
         self._streak: dict[str, int] = {}
@@ -135,7 +136,7 @@ class Observer:
         if lan_ok and api_ok and cycle_count % self._data_cycles == 0:
             self._poll_data()
         if lan_ok and cycle_count % self._xcheck_cycles == 0:
-            self._poll_xcheck()
+            self._poll_xcheck(now)
         if cycle_count % NET_DNS_CYCLES == 0 and internet_ok:
             self._dns_ok = self._check_dns(self._dns_host)[0]
         self._net_issues = self._net.update(bool(internet_ok), lan_ok, tailscale_ok, self._dns_ok)
@@ -169,10 +170,14 @@ class Observer:
             self._streak[key] = self._streak.get(key, 0) + 1
         self._host_issues = [i for k, i in found.items() if self._streak[k] >= self._confirm]
 
-    def _poll_xcheck(self) -> None:
+    def _poll_xcheck(self, now: float = 0.0) -> None:
         """Cross-check of the host monitor. Never raises; an unanswered probe changes nothing."""
         try:
-            self._x_issues = self._xcheck.update(self._fetch_probe(), self.host)
+            probe = self._fetch_probe()
+            if isinstance(probe, dict) and isinstance(probe.get("generated_at"), (int, float)):
+                self.containers = {"known": True, "probed_at": float(probe["generated_at"]), "polled_at": now,
+                                   "running": probe.get("running")}
+            self._x_issues = self._xcheck.update(probe, self.host)
             self.xcheck = dict(self._xcheck.last)
         except Exception as e:
             log.warning("Cross-check failed: %s", type(e).__name__)

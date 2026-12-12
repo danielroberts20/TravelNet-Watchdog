@@ -82,7 +82,7 @@ from checks import (
     check_cert_expiry,
     )
 from actions import (ssh_restart_docker, ssh_reboot_travelnet, shelly_power_cycle,
-                     gate_restart_api, gate_restart_stack, gate_reboot)
+                     gate_restart_api, gate_restart_stack, gate_reboot, gate_restart_container)
 from notify import notify
 from dns_pin import pin_host_to_ip
 from cert_pin import PinnedFingerprintAdapter, leaf_fingerprint_from_file
@@ -111,7 +111,10 @@ from config import (
     ACTION_MODE,
     OVERLOAD_HOLD_SECONDS,
     HOST_FRESH_SECONDS,
+    CONTAINER_RECOVERY, CONTAINER_RECOVERY_NAMES, CONTAINER_GRACE_SECONDS, CONTAINER_COOLDOWN_SECONDS,
+    CONTAINER_RESTART_BUDGET, CONTAINER_BUDGET_WINDOW_SECONDS,
 )
+import container_recovery
 import healthcheck
 import ladder
 import recovery_state
@@ -229,6 +232,41 @@ def _note_shadow(legacy: "ladder.Decision", v2: "ladder.Decision", seen: set, pu
     push("🕶️ Watchdog (shadow)", f"New ladder would {what}; legacy ladder does {legacy.action}. No change made.")
 
 
+def _container_recovery_step(cr, observer, now, healthy, maintenance, seen: set, push, restart=None) -> str | None:
+    """One cycle of per-container recovery. Shadow (the default) only says what it WOULD do; it never raises.
+    Returns the action label when a restart really ran, for the incident history."""
+    host = ladder.host_view(observer.host, now, HOST_FRESH_SECONDS)
+    live = ACTION_MODE == "live" and CONTAINER_RECOVERY == "live"
+    ran = None
+    for v in cr.evaluate(now, observer.containers, healthy, maintenance,
+                         overloaded=host.fresh and host.overloaded, storage_trouble=host.fresh and host.storage_trouble):
+        key = f"container_failing_{v.container}"
+        if v.exhausted:
+            observer.set_extra(Issue(key, "critical", "Container keeps failing",
+                                     f"{v.container} is down and {v.why}. It needs a person: no more automatic restarts "
+                                     "until the window passes.", remind_s=3600))
+        else:
+            observer.clear_extra(key)
+        if v.action != container_recovery.RESTART:
+            if v.container not in cr.last.get("tracking", {}):
+                seen.difference_update({k for k in seen if k[0] == v.container})      # it is back: forget the episode
+            continue
+        if not live:
+            if (v.container, v.since) not in seen:
+                seen.add((v.container, v.since))
+                log.info(f"SHADOW: would restart container {v.container} ({v.why}).")
+                push("🕶️ Watchdog (shadow)", f"Would restart container {v.container} ({v.why}). No change made.")
+            continue
+        push("🔄 Watchdog", f"Restarting container {v.container} ({v.why}).")
+        ok, detail = (restart or gate_restart_container)(v.container)
+        log.info(f"Container restart {v.container}: {ok} — {detail}")
+        cr.record(v.container, now)
+        if not ok:
+            push("⚠️ Watchdog", f"Restarting {v.container} failed: {detail[-120:]}")
+        ran = f"restart_container:{v.container}"
+    return ran
+
+
 def run():
     global notified_prefect, notified_watchdog, notified_shelly, notified_cloudflare, notified_ssh, notified_final, notified_maintenance
     start_server()
@@ -267,6 +305,11 @@ def run():
     shadow_seen: set = set()
     observer = Observer(notify)
     observer.load(saved["observer"], time.time())
+    cont_rec = container_recovery.ContainerRecovery(
+        CONTAINER_RECOVERY_NAMES, CONTAINER_GRACE_SECONDS, CONTAINER_COOLDOWN_SECONDS, CONTAINER_RESTART_BUDGET,
+        CONTAINER_BUDGET_WINDOW_SECONDS)
+    cont_rec.load(saved.get("container_recovery"), time.time())
+    cont_shadow_seen: set = set()
     incident_log = IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, close_after=RECOVERY_THRESHOLD)
     incident_log.load()
     last_saved: dict = {}
@@ -429,7 +472,9 @@ def run():
             hold_cycles = 0
             last_action = None
             shadow_seen.clear()
-            observer.clear_extra()
+            # only the recovery ladder's own notices: the per-container recovery keeps its own while TravelNet is healthy
+            observer.clear_extra("recovery_hold")
+            observer.clear_extra("power_cycle_withheld")
             if consecutive_successes == RECOVERY_THRESHOLD:
                 # The outage is over, whether or not we alerted about it (we may have been off): re-arm the allowance.
                 power_cycles = 0
@@ -532,6 +577,14 @@ def run():
         except Exception as e:
             log.warning(f"Host observer error: {type(e).__name__}: {e}")
 
+        # --- Per-container recovery (shadow unless CONTAINER_RECOVERY=live and ACTION_MODE=live; never breaks the loop) ---
+        try:
+            ran = _container_recovery_step(cont_rec, observer, now, travelnet_healthy, is_maintenance_mode(),
+                                           cont_shadow_seen, notify)
+            cycle_action = cycle_action or ran
+        except Exception as e:
+            log.warning(f"Container recovery error: {type(e).__name__}: {e}")
+
         # --- Incident history (observe only; never breaks the loop) ---
         try:
             incident_log.observe(
@@ -561,7 +614,7 @@ def run():
             "notified_prefect": notified_prefect, "notified_shelly": notified_shelly,
             "notified_cloudflare": notified_cloudflare, "notified_ssh": notified_ssh,
             "notified_final": notified_final, "cert_notified": dict(_cert_notified),
-            "observer": observer.state(),
+            "observer": observer.state(), "container_recovery": cont_rec.state(),
         }
         if snapshot != last_saved or cycle_count % 10 == 0:      # a heartbeat every ~10 cycles keeps saved_at fresh
             if recovery_state.save_state(STATE_PATH, {**snapshot, "saved_at": time.time()}):
@@ -599,6 +652,7 @@ def run():
             host=observer.host,
             data=observer.data,
             xcheck=getattr(observer, "xcheck", None),
+            container_recovery={"mode": "live" if (ACTION_MODE == "live" and CONTAINER_RECOVERY == "live") else "shadow", **cont_rec.last},
             incidents=incident_log.status(),
             action_mode=ACTION_MODE,
         )
