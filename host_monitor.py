@@ -14,7 +14,7 @@ import requests
 
 from alerting import Issue
 from config import (
-    GATE_SSH_KEY, HOST_REPORT_STALE_SECONDS, TRAVELNET_API_TOKEN, TRAVELNET_API_URL_LAN,
+    GATE_SSH_KEY, HOST_REPORT_STALE_SECONDS, TRAVELNET_API_URL_LAN, WATCHDOG_TOKEN,
     TRAVELNET_LAN_HOST, TRAVELNET_SSH_USER,
 )
 
@@ -22,7 +22,7 @@ from config import (
 def fetch_via_api(get=requests.get) -> dict | None:
     try:
         r = get(f"{TRAVELNET_API_URL_LAN}/metadata/readiness",
-                headers={"Authorization": f"Bearer {TRAVELNET_API_TOKEN}"}, timeout=8)
+                headers={"Authorization": f"Bearer {WATCHDOG_TOKEN}"}, timeout=8)
         r.raise_for_status()
         data = r.json()
         return data if isinstance(data, dict) else None

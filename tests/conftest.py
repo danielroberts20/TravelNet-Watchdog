@@ -26,7 +26,7 @@ _FORCED = {
     "TRAVELNET_LAN_HOST": "192.0.2.10", "TRAVELNET_API_URL": "https://api.test.invalid",
     "TRAVELNET_API_URL_LAN": "http://192.0.2.10:8000", "TRAVELNET_TAILSCALE_HOST": "tailnet.test.invalid",
     "PREFECT_API_URL": "http://192.0.2.10:4200/api", "PREFECT_API_AUTH_STRING": "",
-    "TRAVELNET_API_TOKEN": "test-token", "WATCHDOG_TOKEN": "test-token", "WATCHDOG_ADMIN_TOKEN": "test-admin-token",
+    "WATCHDOG_TOKEN": "test-token", "WATCHDOG_ADMIN_TOKEN": "test-admin-token",
     "SHELLY_IP": "192.0.2.11", "PC_TAILSCALE_HOST": "pc.test.invalid", "PC_MAC": "00:00:00:00:00:00",
     "PUSHCUT_WEBHOOK_URL": "", "WATCHDOG_HEALTHCHECK_IO_PING_URL": "", "ALERT_EMAIL_HC_URL": "",
     "WATCHDOG_STATE_PATH": os.path.join(_SANDBOX, "state.json"),
