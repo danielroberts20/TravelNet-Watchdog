@@ -16,7 +16,7 @@ import transport
 from config import (
     INTERNET_CHECK_HOST,
     TRAVELNET_API_URL,
-    TRAVELNET_API_TOKEN,
+    WATCHDOG_TOKEN,
     TRAVELNET_TAILSCALE_HOST,
     TRAVELNET_LAN_HOST,
     TRAVELNET_API_URL_LAN,
@@ -119,7 +119,7 @@ def check_api() -> tuple[bool, str]:
     try:
         resp = requests.get(
             f"{TRAVELNET_API_URL_LAN}/metadata/watchdog",
-            headers={"Authorization": f"Bearer {TRAVELNET_API_TOKEN}"},
+            headers={"Authorization": f"Bearer {WATCHDOG_TOKEN}"},
             timeout=10,
         )
         ok = resp.status_code == 200
@@ -140,8 +140,7 @@ def check_cloudflare() -> tuple[bool, str]:
     which the public CA trust store is the right tool for."""
     try:
         resp = requests.get(
-                f"{TRAVELNET_API_URL}/metadata/status",
-                headers={"Authorization": f"Bearer {TRAVELNET_API_TOKEN}"},
+                f"{TRAVELNET_API_URL}/metadata/status",  # open route: no token sent over the internet
                 timeout=10,
                 verify=True,
             )

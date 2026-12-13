@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from alerting import Issue
-from config import TRAVELNET_API_TOKEN, TRAVELNET_API_URL_LAN
+from config import TRAVELNET_API_URL_LAN
 
 DAY = 24 * 3600
 
@@ -37,8 +37,7 @@ STREAM_LABELS = {
 
 def fetch_status(get=requests.get) -> dict | None:
     try:
-        r = get(f"{TRAVELNET_API_URL_LAN}/metadata/status",
-                headers={"Authorization": f"Bearer {TRAVELNET_API_TOKEN}"}, timeout=8)
+        r = get(f"{TRAVELNET_API_URL_LAN}/metadata/status", timeout=8)  # open route: no token
         r.raise_for_status()
         data = r.json()
         return data if isinstance(data, dict) else None
