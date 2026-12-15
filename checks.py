@@ -131,7 +131,7 @@ def check_api() -> tuple[bool, str]:
     except Exception as e:
         return False, str(e)
 
-def check_cloudflare() -> tuple[bool, str]:
+def _check_public_path() -> tuple[bool, str]:
     """Hit the TravelNet API health endpoint via the Cloudflare tunnel (api.travelnet.dev).
     Uses standard chain-of-trust verification (verify=True), not CERT_PATH pinning —
     this call goes through Cloudflare's edge, which presents its own managed cert
@@ -152,6 +152,25 @@ def check_cloudflare() -> tuple[bool, str]:
         return False, "timed out"
     except Exception as e:
         return False, str(e)
+
+
+def _cloudflare_edge_reachable() -> bool:
+    """Read-only probe of Cloudflare itself (not our tunnel): a 200 from the edge counts."""
+    try:
+        return requests.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=5, verify=True).status_code == 200
+    except Exception:
+        return False
+
+
+def check_cloudflare() -> tuple[bool, str]:
+    """Public path check, with a diagnosis on failure: Cloudflare itself down, or our tunnel/origin behind it?
+    The caller only alerts when the TravelNet Pi is healthy locally, so a reachable edge points at the tunnel."""
+    ok, detail = _check_public_path()
+    if ok:
+        return ok, detail
+    if _cloudflare_edge_reachable():
+        return False, f"{detail}; Cloudflare edge reachable, so the tunnel/cloudflared is the likely fault"
+    return False, f"{detail}; Cloudflare edge also unreachable, so Cloudflare or this Pi's internet is down"
 
 
 def check_ssh() -> tuple[bool, bool, str]:
