@@ -451,3 +451,48 @@ def test_the_reboot_of_2026_12_05_replayed_sends_nothing_new():
     obs.cycle(1, NOW + 30, True, True, True, False, mono=35.0)   # NTP step
     obs.cycle(2, NOW + 90, True, True, True, False, mono=95.0)
     assert sent == []                                         # no clock alert, no "Still open (4281 h)", no "Resolved"
+
+
+# ---------------- daily heartbeat (alert-only) ----------------
+
+def hb_status(sent_ago_s):
+    return {"daily_heartbeat": {"last_sent_at": iso(NOW - sent_ago_s)}}
+
+
+def test_heartbeat_ok_within_30h():
+    assert hm.heartbeat_issue(hb_status(29 * 3600), NOW) is None
+
+
+def test_heartbeat_missing_after_30h():
+    issue = hm.heartbeat_issue(hb_status(31 * 3600), NOW)
+    assert issue and issue.key == "heartbeat_missing" and issue.severity == "warn" and "31 h" in issue.text
+
+
+@pytest.mark.parametrize("status", [None, {}, {"daily_heartbeat": {}}, {"daily_heartbeat": {"last_sent_at": None}},
+                                    {"daily_heartbeat": {"last_sent_at": "garbage"}}])
+def test_heartbeat_quiet_when_unknown(status):
+    assert hm.heartbeat_issue(status, NOW) is None
+
+
+def test_fetch_system_status_none_on_failure():
+    def boom(*a, **k):
+        raise RuntimeError("down")
+    assert hm.fetch_system_status(get=boom) is None
+
+
+def test_observer_raises_the_issue_after_confirmation_and_only_on_the_api():
+    sent = []
+    ready = {"ready": True, "generated_at": iso(NOW)}
+    obs = Observer(lambda t, b: sent.append((t, b)), fetch_api=lambda: ready, fetch_gate=lambda now: None,
+                   read_throttled=lambda: 0, read_disk=lambda: None, fetch_status=lambda: hb_status(40 * 3600),
+                   email_fail_fn=lambda b: None, email_clear_fn=lambda: None, poll_cycles=1, confirm_polls=2, self_cycles=999)
+    for i in range(3):
+        obs.cycle(i, NOW + i, True, True, True, False)
+    assert any("Daily heartbeat" in b for _, b in sent)
+    sent.clear()
+    obs2 = Observer(lambda t, b: sent.append((t, b)), fetch_api=lambda: None, fetch_gate=lambda now: ready,
+                    read_throttled=lambda: 0, read_disk=lambda: None, fetch_status=lambda: hb_status(40 * 3600),
+                    email_fail_fn=lambda b: None, email_clear_fn=lambda: None, poll_cycles=1, confirm_polls=2, self_cycles=999)
+    for i in range(3):
+        obs2.cycle(i, NOW + i, True, False, True, False)
+    assert not any("Daily heartbeat" in b for _, b in sent)

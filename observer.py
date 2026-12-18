@@ -57,7 +57,7 @@ def email_clear(url: str = ALERT_EMAIL_HC_URL) -> None:
 
 class Observer:
     def __init__(self, notify: Callable[[str, str], None], fetch_api=None, fetch_gate=None,
-                 read_throttled=None, read_disk=None, email_fail_fn=email_fail, email_clear_fn=email_clear,
+                 read_throttled=None, read_disk=None, fetch_status=None, email_fail_fn=email_fail, email_clear_fn=email_clear,
                  poll_cycles: int = HOST_POLL_CYCLES, confirm_polls: int = HOST_CONFIRM_POLLS,
                  self_cycles: int = SELFCHECK_CYCLES, fetch_data=None, data_cycles: int = DATA_POLL_CYCLES,
                  data_limits: dict | None = None, check_dns=None, dns_host: str | None = None,
@@ -65,6 +65,7 @@ class Observer:
         self.alerts = AlertManager(notify, email_fail_fn, email_clear_fn, REMINDER_SECONDS)
         self._fetch_api = fetch_api or host_monitor.fetch_via_api
         self._fetch_gate = fetch_gate or host_monitor.fetch_via_gate
+        self._fetch_status = fetch_status or host_monitor.fetch_system_status
         self._read_throttled = read_throttled or selfcheck.read_throttled
         self._read_disk = read_disk or selfcheck.read_disk
         self._poll_cycles, self._confirm, self._self_cycles = poll_cycles, confirm_polls, self_cycles
@@ -159,6 +160,13 @@ class Observer:
         if r is None:
             return                     # cannot see the host: the recovery ladder owns that situation
         found = {i.key: i for i in host_monitor.evaluate(r)}
+        if source == "api":            # alert-only: a missing daily heartbeat (needs the API; never blocks the poll)
+            try:
+                hb = host_monitor.heartbeat_issue(self._fetch_status(), now)
+            except Exception:
+                hb = None
+            if hb:
+                found[hb.key] = hb
         found_self = host_monitor.clock_skew_seconds(r, now) if source == "api" else None
         # The clock check goes through the same confirmation as the host checks: after a boot the clock is months
         # behind for about 30 s until NTP steps it, which one poll can see but two consecutive polls cannot.
