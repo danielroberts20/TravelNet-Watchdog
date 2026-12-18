@@ -30,6 +30,38 @@ def fetch_via_api(get=requests.get) -> dict | None:
         return None
 
 
+# The daily heartbeat goes out at 08:00 UTC; 30 hours without one means a day was missed (with slack for a late run).
+HEARTBEAT_MISSING_SECONDS = 30 * 3600
+
+
+def fetch_system_status(get=requests.get) -> dict | None:
+    """TravelNet's "System OK?" read (API only), or None when it cannot be fetched."""
+    try:
+        r = get(f"{TRAVELNET_API_URL_LAN}/metadata/system-status",
+                headers={"Authorization": f"Bearer {TRAVELNET_API_TOKEN}"}, timeout=8)
+        r.raise_for_status()
+        data = r.json()
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def heartbeat_issue(status: dict | None, now: float) -> Issue | None:
+    """Warn when TravelNet's daily heartbeat has not gone out for a day. Alert-only. Nothing is raised when the
+    read is unavailable, when no heartbeat has ever been sent (the feature is new), or when the time is unreadable."""
+    sent = ((status or {}).get("daily_heartbeat") or {}).get("last_sent_at")
+    if not sent:
+        return None
+    try:
+        age = now - datetime.fromisoformat(sent.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return None
+    if age <= HEARTBEAT_MISSING_SECONDS:
+        return None
+    return Issue("heartbeat_missing", "warn", "Daily heartbeat",
+                 f"TravelNet's daily heartbeat has not gone out for {int(age // 3600)} h; its worker or flows may be down")
+
+
 def report_state(report: dict, now: float, stale_after: float = HOST_REPORT_STALE_SECONDS) -> dict:
     try:
         age = max(0, int(now - datetime.fromisoformat(report["generated_at"]).timestamp()))
