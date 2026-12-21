@@ -38,6 +38,7 @@ def sequence(wd, state_path, cycles, ssh_down=False):
         "time": types.SimpleNamespace(time=lambda: clock["t"], sleep=sleep), "STATE_PATH": str(state_path),
         # the loop must never write the real incident history
         "INCIDENT_LOG_PATH": str(state_path) + ".incidents", "INCIDENT_OPEN_PATH": str(state_path) + ".incident",
+        "OUTAGE_LOG_PATH": str(state_path) + ".outages", "OUTAGE_OPEN_PATH": str(state_path) + ".outage",
         "last_manual_action": lambda: {},
         "start_server": lambda: None, "check_internet": lambda: (True, "ok"),
         "check_lan_ping": lambda: (True, "ok"), "check_tailscale_ping": lambda: (True, "ok"),

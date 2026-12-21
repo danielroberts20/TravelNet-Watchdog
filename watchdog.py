@@ -90,7 +90,7 @@ from config import (
     CHECK_INTERVAL_SECONDS,
     RECOVERY_COOLDOWN_SECONDS,
     RECOVERY_THRESHOLD,
-    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, HISTORY_PATH, ACTION_LOG_PATH,
+    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, OUTAGE_LOG_PATH, OUTAGE_OPEN_PATH, HISTORY_PATH, ACTION_LOG_PATH,
     TRAVELNET_HEARTBEAT_URL,
     TRAVELNET_LAN_HOST,
     WATCHDOG_TOKEN,
@@ -124,6 +124,7 @@ import recovery_state
 from observer import Observer
 from alerting import Issue
 from incidents import IncidentLog
+from outagewatch import OutageWatch
 import history
 import actionlog
 from server import (
@@ -406,6 +407,8 @@ def run():
     coordinator.reset()
     incident_log = IncidentLog(INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, close_after=RECOVERY_THRESHOLD)
     incident_log.load()
+    outage_watch = OutageWatch(notify, OUTAGE_LOG_PATH, OUTAGE_OPEN_PATH)
+    outage_watch.load()
     history.configure(HISTORY_PATH).load(time.time())
     actionlog.configure(ACTION_LOG_PATH)
     last_saved: dict = {}
@@ -724,6 +727,10 @@ def run():
                 manual=last_manual_action(), mono=time.monotonic() if hasattr(time, "monotonic") else None)
         except Exception as e:
             log.warning(f"Incident history error: {type(e).__name__}: {e}")
+
+        # --- Outage watch: classify an internet outage (internet only vs power) and push when it ends (observe only) ---
+        outage_watch.observe(now, time.monotonic() if hasattr(time, "monotonic") else None, internet_ok, lan_ok,
+                             is_maintenance_mode())
 
         # --- Check history for the admin page (observe only; never raises) ---
         history.HISTORY.observe(
