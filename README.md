@@ -1,5 +1,7 @@
 # Watchdog
 
+![Watchdog](https://healthchecks.io/b/2/8bf6b246-5b94-40fa-822c-8c2837f80636.svg)
+
 Monitors the TravelNet Raspberry Pi and takes automated recovery actions on failure.
 
 ## What it does
