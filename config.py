@@ -69,6 +69,8 @@ INCIDENT_OPEN_PATH = os.getenv("WATCHDOG_INCIDENT_OPEN", "/home/dan/watchdog/inc
 # Serve on this Pi (the proxy puts the caller's login in a header). Empty (the default) = off: only the token works.
 ADMIN_TAILSCALE_LOGIN = os.getenv("ADMIN_TAILSCALE_LOGIN", "").strip()
 ACTION_LOG_PATH = os.getenv("WATCHDOG_ACTION_LOG", "/home/dan/watchdog/actions.jsonl")   # audit trail of admin-page actions
+OUTAGE_LOG_PATH = os.getenv("WATCHDOG_OUTAGE_LOG", "/home/dan/watchdog/outages.jsonl")   # internet outages and their kind (outagewatch.py)
+OUTAGE_OPEN_PATH = os.getenv("WATCHDOG_OUTAGE_OPEN", "/home/dan/watchdog/outage_open.json")
 HISTORY_PATH = os.getenv("WATCHDOG_HISTORY", "/home/dan/watchdog/history.jsonl")   # check transitions for the admin page
 
 # --- Escalation state and the power-cycle cap ---
