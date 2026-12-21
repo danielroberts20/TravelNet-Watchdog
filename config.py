@@ -71,6 +71,9 @@ ADMIN_TAILSCALE_LOGIN = os.getenv("ADMIN_TAILSCALE_LOGIN", "").strip()
 ACTION_LOG_PATH = os.getenv("WATCHDOG_ACTION_LOG", "/home/dan/watchdog/actions.jsonl")   # audit trail of admin-page actions
 OUTAGE_LOG_PATH = os.getenv("WATCHDOG_OUTAGE_LOG", "/home/dan/watchdog/outages.jsonl")   # internet outages and their kind (outagewatch.py)
 OUTAGE_OPEN_PATH = os.getenv("WATCHDOG_OUTAGE_OPEN", "/home/dan/watchdog/outage_open.json")
+CONNLOG_PATH = os.getenv("WATCHDOG_CONNLOG", "/home/dan/watchdog/connectivity.jsonl")   # router + 1.1.1.1 log (connlog.py)
+ROUTER_HOST = os.getenv("WATCHDOG_ROUTER_HOST", "")          # empty = the default gateway from `ip route`
+PUBLIC_PING_HOST = "1.1.1.1"
 HISTORY_PATH = os.getenv("WATCHDOG_HISTORY", "/home/dan/watchdog/history.jsonl")   # check transitions for the admin page
 
 # --- Escalation state and the power-cycle cap ---

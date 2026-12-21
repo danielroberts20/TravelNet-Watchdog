@@ -15,6 +15,8 @@ import requests
 import transport
 from config import (
     INTERNET_CHECK_HOST,
+    ROUTER_HOST,
+    PUBLIC_PING_HOST,
     TRAVELNET_API_URL,
     WATCHDOG_TOKEN,
     TRAVELNET_TAILSCALE_HOST,
@@ -39,6 +41,12 @@ def check_internet() -> tuple[bool, str]:
     )
     ok = result.returncode == 0
     return ok, "ok" if ok else "no response from 8.8.8.8"
+
+
+def check_router_and_public() -> tuple[bool, bool]:
+    """(router answers, 1.1.1.1 answers): the pair that tells an upstream outage from a router one. Observe-only."""
+    from connlog import default_gateway, ping_ok
+    return ping_ok(ROUTER_HOST or default_gateway()), ping_ok(PUBLIC_PING_HOST)
 
 
 def check_shelly() -> tuple[bool, str]:

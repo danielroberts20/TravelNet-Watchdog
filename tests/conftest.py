@@ -35,6 +35,7 @@ _FORCED = {
     "WATCHDOG_INCIDENT_OPEN": os.path.join(_SANDBOX, "incident_open.json"),
     "WATCHDOG_OUTAGE_LOG": os.path.join(_SANDBOX, "outages.jsonl"),
     "WATCHDOG_OUTAGE_OPEN": os.path.join(_SANDBOX, "outage_open.json"),
+    "WATCHDOG_CONNLOG": os.path.join(_SANDBOX, "connectivity.jsonl"),
     "WATCHDOG_HISTORY": os.path.join(_SANDBOX, "history.jsonl"),
     "WATCHDOG_ACTION_LOG": os.path.join(_SANDBOX, "actions.jsonl"),
     "ADMIN_TAILSCALE_LOGIN": "",

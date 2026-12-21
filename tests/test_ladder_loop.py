@@ -39,6 +39,7 @@ def sequence(wd, state_path, cycles, ssh_down=False):
         # the loop must never write the real incident history
         "INCIDENT_LOG_PATH": str(state_path) + ".incidents", "INCIDENT_OPEN_PATH": str(state_path) + ".incident",
         "OUTAGE_LOG_PATH": str(state_path) + ".outages", "OUTAGE_OPEN_PATH": str(state_path) + ".outage",
+        "CONNLOG_PATH": str(state_path) + ".connlog", "check_router_and_public": lambda: (True, True),
         "last_manual_action": lambda: {},
         "start_server": lambda: None, "check_internet": lambda: (True, "ok"),
         "check_lan_ping": lambda: (True, "ok"), "check_tailscale_ping": lambda: (True, "ok"),

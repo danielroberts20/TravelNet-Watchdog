@@ -75,6 +75,7 @@ from checks import (
     check_api,
     check_shelly,
     check_cloudflare,
+    check_router_and_public,
     check_ssh,
     check_prefect_server,
     check_prefect_serve,
@@ -90,7 +91,7 @@ from config import (
     CHECK_INTERVAL_SECONDS,
     RECOVERY_COOLDOWN_SECONDS,
     RECOVERY_THRESHOLD,
-    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, OUTAGE_LOG_PATH, OUTAGE_OPEN_PATH, HISTORY_PATH, ACTION_LOG_PATH,
+    INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, OUTAGE_LOG_PATH, OUTAGE_OPEN_PATH, CONNLOG_PATH, HISTORY_PATH, ACTION_LOG_PATH,
     TRAVELNET_HEARTBEAT_URL,
     TRAVELNET_LAN_HOST,
     WATCHDOG_TOKEN,
@@ -125,6 +126,7 @@ from observer import Observer
 from alerting import Issue
 from incidents import IncidentLog
 from outagewatch import OutageWatch
+from connlog import ConnLog
 import history
 import actionlog
 from server import (
@@ -409,6 +411,7 @@ def run():
     incident_log.load()
     outage_watch = OutageWatch(notify, OUTAGE_LOG_PATH, OUTAGE_OPEN_PATH)
     outage_watch.load()
+    conn_log = ConnLog(CONNLOG_PATH)
     history.configure(HISTORY_PATH).load(time.time())
     actionlog.configure(ACTION_LOG_PATH)
     last_saved: dict = {}
@@ -731,6 +734,12 @@ def run():
         # --- Outage watch: classify an internet outage (internet only vs power) and push when it ends (observe only) ---
         outage_watch.observe(now, time.monotonic() if hasattr(time, "monotonic") else None, internet_ok, lan_ok,
                              is_maintenance_mode())
+        # --- Connectivity log: router vs 1.1.1.1, written on change (observe only; never breaks the loop) ---
+        try:
+            router_ok, public_ok = check_router_and_public()
+            conn_log.observe(now, time.monotonic() if hasattr(time, "monotonic") else None, router_ok, public_ok)
+        except Exception as e:
+            log.warning(f"Connectivity log error: {type(e).__name__}: {e}")
 
         # --- Check history for the admin page (observe only; never raises) ---
         history.HISTORY.observe(
