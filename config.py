@@ -29,6 +29,9 @@ WATCHDOG_TOKEN = os.getenv("WATCHDOG_TOKEN", "")
 # Bearer token required by this server's control routes (actions, maintenance mode) and log routes.
 # Separate from WATCHDOG_TOKEN (which TravelNet also holds). Unset = those routes are refused, not open.
 WATCHDOG_ADMIN_TOKEN = os.getenv("WATCHDOG_ADMIN_TOKEN", "")
+# A second bearer token that can only read: the detail and log routes, never an action or maintenance mode. It is for the
+# Dashboard, so the Dashboard never holds the control token. Unset (the default) = no read-only access.
+WATCHDOG_READ_TOKEN = os.getenv("WATCHDOG_READ_TOKEN", "").strip()
 
 # --- Log mirroring ---
 MIRROR_INTERVAL_CYCLES = 5  # every ~5 minutes
@@ -68,6 +71,9 @@ INCIDENT_OPEN_PATH = os.getenv("WATCHDOG_INCIDENT_OPEN", "/home/dan/watchdog/inc
 # Optional: a Tailscale login allowed to use the protected routes without the token, when the request arrives through Tailscale
 # Serve on this Pi (the proxy puts the caller's login in a header). Empty (the default) = off: only the token works.
 ADMIN_TAILSCALE_LOGIN = os.getenv("ADMIN_TAILSCALE_LOGIN", "").strip()
+# The tailnet addresses (comma-separated, IPv4 and IPv6) of the devices that login may use without the token. A device that is
+# not listed is asked for the token. Empty (the default) = no device is signed in automatically.
+ADMIN_TAILSCALE_DEVICES = os.getenv("ADMIN_TAILSCALE_DEVICES", "")
 ACTION_LOG_PATH = os.getenv("WATCHDOG_ACTION_LOG", "/home/dan/watchdog/actions.jsonl")   # audit trail of admin-page actions
 OUTAGE_LOG_PATH = os.getenv("WATCHDOG_OUTAGE_LOG", "/home/dan/watchdog/outages.jsonl")   # internet outages and their kind (outagewatch.py)
 OUTAGE_OPEN_PATH = os.getenv("WATCHDOG_OUTAGE_OPEN", "/home/dan/watchdog/outage_open.json")
