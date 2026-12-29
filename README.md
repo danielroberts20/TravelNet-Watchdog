@@ -29,6 +29,12 @@ The control routes on port 9001 (`/action/*`, `/maintenance`) and the log routes
 (503); they are never left open. The status page (`/`), `/status` and `/heartbeat` stay open. The web page asks for
 the token when you use a control and keeps it in `sessionStorage` for the tab.
 
+- `WATCHDOG_READ_TOKEN` (optional) is a second token that can only read the detail and log routes. The Dashboard uses it.
+- `ADMIN_TAILSCALE_LOGIN` with `ADMIN_TAILSCALE_DEVICES` (optional) signs in the listed devices of that login without a
+  token, through Tailscale Serve. The devices are tailnet addresses, separated by commas. With no device listed, nobody is
+  signed in automatically.
+- Requests that change something are accepted only from the Watchdog's own page or with the control token.
+
 ```bash
 curl -X POST -H "Authorization: Bearer $WATCHDOG_ADMIN_TOKEN" http://<watchdog>:9001/maintenance
 ```

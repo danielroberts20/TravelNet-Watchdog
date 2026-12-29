@@ -5,6 +5,7 @@ Runs in a background thread alongside the main monitoring loop.
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -15,7 +16,8 @@ from logtools import tail_bytes, tail_lines
 import actions as _actions
 import recovery_state
 from notify import notify as _notify
-from config import ADMIN_TAILSCALE_LOGIN, CONTROL_BIND_HOST, INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH, MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN
+from config import (ADMIN_TAILSCALE_DEVICES, ADMIN_TAILSCALE_LOGIN, CONTROL_BIND_HOST, INCIDENT_LOG_PATH, INCIDENT_OPEN_PATH,
+                    MAINTENANCE_PATH, WATCHDOG_ADMIN_TOKEN, WATCHDOG_READ_TOKEN)
 import actionlog
 import adminview
 import history
@@ -255,6 +257,19 @@ _WEB_CSP = ("default-src 'self'; style-src 'self'; script-src 'self'; connect-sr
             "img-src 'self' data:; frame-ancestors 'none'")
 
 
+def _address(raw: str | None):
+    """`raw` as one IP address, or None. A list of addresses is not one address, so it never matches."""
+    try:
+        return ipaddress.ip_address((raw or "").strip())
+    except ValueError:
+        return None
+
+
+def parse_devices(raw: str | None) -> set:
+    """The device addresses in a comma-separated setting; anything that is not an address is skipped."""
+    return {a for a in map(_address, (raw or "").split(",")) if a is not None}
+
+
 class Handler(BaseHTTPRequestHandler):
     # Without this, a single stalled/slow client blocks the request-reading
     # step forever; combined with a single-threaded server that wedges every
@@ -264,40 +279,78 @@ class Handler(BaseHTTPRequestHandler):
     def _peer_ip(self) -> str:
         return self.client_address[0]
 
+    def _via_local_proxy(self) -> bool:
+        """The connection comes from this Pi itself: Tailscale Serve proxies to 127.0.0.1. Only then are the headers that
+        Serve sets (`Tailscale-User-Login`, `X-Forwarded-For`, `X-Forwarded-Host`) believed."""
+        return self._peer_ip() in ("127.0.0.1", "::1")
+
     def _tailnet_login(self) -> str | None:
-        """The Tailscale login that may use the protected routes without the token, or None.
-        Only when `ADMIN_TAILSCALE_LOGIN` is set, the connection comes from this Pi itself (Tailscale Serve proxies to
-        127.0.0.1, and sets `Tailscale-User-Login` itself) and the header names exactly that login. A request that reaches
-        the port directly, from the LAN or the tailnet, has another peer address, so a forged header there is ignored."""
+        """The Tailscale login that may use the protected routes without the token, or None. All of these must hold:
+        `ADMIN_TAILSCALE_LOGIN` is set, the request came through Tailscale Serve on this Pi, Serve names exactly that login,
+        and the calling device is listed in `ADMIN_TAILSCALE_DEVICES`. A request that reaches the port directly, from the
+        LAN or the tailnet, has another peer address, so a forged header there is ignored."""
         want = ADMIN_TAILSCALE_LOGIN
         given = self.headers.get("Tailscale-User-Login", "")
-        if (want and given and self._peer_ip() in ("127.0.0.1", "::1")
-                and hmac.compare_digest(given.lower().encode("utf-8"), want.lower().encode("utf-8"))):
+        if (want and given and self._via_local_proxy()
+                and hmac.compare_digest(given.lower().encode("utf-8"), want.lower().encode("utf-8"))
+                and _address(self.headers.get("X-Forwarded-For")) in parse_devices(ADMIN_TAILSCALE_DEVICES)):
             return given
         return None
+
+    def _page_origin(self) -> str | None:
+        """Where a browser says the request was made: "own" (this Watchdog's page), "other" (anywhere else), or None when
+        it says nothing, as with curl and the maintenance scripts."""
+        site = self.headers.get("Sec-Fetch-Site")
+        origin = self.headers.get("Origin")
+        if site is None and origin is None:
+            return None
+        if site is not None and site.strip().lower() != "same-origin":
+            return "other"
+        if origin is not None:
+            host = self.headers.get("X-Forwarded-Host") if self._via_local_proxy() else None
+            host = (host or self.headers.get("Host") or "").strip().lower()
+            if not host or origin.strip().lower() not in (f"https://{host}", f"http://{host}"):
+                return "other"
+        return "own"
 
     def _audit(self, **fields) -> None:
         """One audit-trail entry with the caller: their address and how they were let in (token or Tailscale login)."""
         actionlog.LOG.record({"t": time.time(), "ip": self._peer_ip(), "via": getattr(self, "_auth_via", None), **fields})
 
-    def _require_token(self) -> bool:
-        """True if the request carries the control token (or is the allowed Tailscale login through Serve). Otherwise
-        sends 401 (or 503 when no token is configured: the protected routes are refused, never left open) and returns False."""
-        login = self._tailnet_login()
-        if login:
-            self._auth_via = "tailscale:" + login
-            return True
-        expected = WATCHDOG_ADMIN_TOKEN
-        if not expected:
-            self._json_response(503, {"error": "Control token is not configured on the Watchdog"})
+    def _require_token(self, write: bool = False) -> bool:
+        """True if the caller may use this route. `write` marks the routes that change something.
+        Reading needs the control token, the read-only token, or the allowed Tailscale login and device through Serve.
+        Changing something needs the control token or that login, never the read-only token, and is refused when a browser
+        says the request came from another website; without the token it must come from this Watchdog's own page.
+        Otherwise sends 401 or 403 (or 503 when no token is configured: the protected routes are never left open)."""
+        origin = self._page_origin() if write else None
+        if origin == "other":
+            logger.warning("Control request refused: it came from another website (peer %s)", self._peer_ip())
+            self._json_response(403, {"error": "Refused: use the Watchdog's own page"})
             return False
         header = self.headers.get("Authorization", "")
-        given = header[len("Bearer "):] if header.startswith("Bearer ") else ""
-        if not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
-            self._json_response(401, {"error": "Unauthorised"})
+        given = (header[len("Bearer "):] if header.startswith("Bearer ") else "").encode("utf-8")
+        if WATCHDOG_ADMIN_TOKEN and hmac.compare_digest(given, WATCHDOG_ADMIN_TOKEN.encode("utf-8")):
+            self._auth_via = "token"
+            return True
+        login = self._tailnet_login()
+        if login:
+            if write and origin != "own":
+                self._json_response(403, {"error": "Refused: use the Watchdog's own page, or send the control token"})
+                return False
+            self._auth_via = "tailscale:" + login
+            return True
+        if WATCHDOG_READ_TOKEN and hmac.compare_digest(given, WATCHDOG_READ_TOKEN.encode("utf-8")):
+            if write:
+                self._json_response(403, {"error": "This token can only read"})
+                return False
+            self._auth_via = "read-token"
+            return True
+        if not WATCHDOG_ADMIN_TOKEN:
+            self._json_response(503, {"error": "Control token is not configured on the Watchdog"})
             return False
-        self._auth_via = "token"
-        return True
+        self._json_response(401, {"error": "Unauthorised"})
+        return False
 
     def _json_response(self, code: int, data: dict):
         body = json.dumps(data).encode("utf-8")
@@ -482,14 +535,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/approvals/test":
-            if not self._require_token():
+            if not self._require_token(write=True):
                 return
             p = approvals.STORE.propose(approvals.SELFTEST, "", "end-to-end test of approve-from-phone", time.time())
             self._json_response(200 if p else 409, {"status": "proposed" if p else "not proposed (disabled, or one is already open)"})
             return
 
         if path == "/maintenance" or path.startswith("/action/"):
-            if not self._require_token():
+            if not self._require_token(write=True):
                 return
 
         if path == "/maintenance":
@@ -538,7 +591,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         if self.path == "/maintenance":
-            if not self._require_token():
+            if not self._require_token(write=True):
                 return
             clear_maintenance_mode()
             self._audit(event="maintenance", status="off")
@@ -600,6 +653,8 @@ def start_server(bind: str | None = None, port: int = PORT, bind_fn=None, retry_
     load_maintenance()
     if not WATCHDOG_ADMIN_TOKEN:
         logger.warning("WATCHDOG_ADMIN_TOKEN is not set: the control and log routes on port %d will refuse every request", port)
+    if ADMIN_TAILSCALE_LOGIN and not parse_devices(ADMIN_TAILSCALE_DEVICES):
+        logger.warning("ADMIN_TAILSCALE_DEVICES lists no device: every device must use the token on the Watchdog page")
     bind_fn = bind_fn or _bind_one
     servers, pending = [], []
     for host in parse_bind(CONTROL_BIND_HOST if bind is None else bind):
